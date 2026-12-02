@@ -37,6 +37,7 @@ from lightrag.base import CURSOR_END, CURSOR_START, DocStatus
 from lightrag.constants import DEFAULT_WORKING_DIR, RELATION_NO_EVIDENCE_SOURCE_IDS
 from lightrag.utils import (
     EmbeddingFunc,
+    get_env_value,
     has_chunk_tracking_row,
     logger,
     make_relation_chunk_key,
@@ -171,7 +172,8 @@ class _DiskPlan:
     def sync(self) -> None:
         """Commit the plan and force its file and directory entry to disk."""
         self.connection.commit()
-        file_fd = os.open(self.path, os.O_RDONLY)
+        # Not O_RDONLY: Windows os.fsync needs a writable descriptor (EBADF).
+        file_fd = os.open(self.path, os.O_RDWR)
         try:
             os.fsync(file_fd)
         finally:
@@ -1062,7 +1064,7 @@ async def _build_rag():
         vector_storage="NoopVectorDBStorage",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
-            embedding_dim=int(os.getenv("EMBEDDING_DIM", "1024")),
+            embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
             max_token_size=8192,
             func=_noop_embed,
             model_name=os.getenv("EMBEDDING_MODEL"),

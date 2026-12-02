@@ -42,18 +42,18 @@ lightrag/evaluation/
 
 ### 1. Install Dependencies
 
-Use the project's `evaluation` extra (recommended; it carries the version caps
+Use the project's `evaluation` extra (recommended; it carries the version floor
 RAGAS needs):
 
 ```bash
 pip install -e ".[evaluation]"
 ```
 
-Or install the packages by hand, keeping the same cap on `langchain-community`
+Or install the packages by hand, keeping the same floor on `ragas`
 (see *Troubleshooting* below for why):
 
 ```bash
-pip install ragas datasets "langchain-community<0.4.2" langfuse
+pip install "ragas>=0.4.4" datasets langfuse
 ```
 
 ### 2. Run Evaluation
@@ -66,6 +66,17 @@ python lightrag/evaluation/offline_retrieval_check.py --strict
 This checks whether the bundled sample questions can lexically retrieve their
 expected sample documents before running LightRAG, embeddings, LLM calls, or
 RAGAS.
+
+To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
+(a folder of Markdown files), shaped like the bundled samples. English words and
+CJK text are both tokenized; CJK runs are indexed as overlapping character
+bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
+
+Each question in the oracle must be unique after trimming leading and trailing
+whitespace. To mark multiple documents as relevant to one question, list them
+together in that entry's `expected_documents` array. Duplicate questions are
+reported as input errors with the duplicate entry's one-based position, and the
+check exits with code `2` without printing evaluation results.
 
 **Basic usage (uses defaults):**
 ```bash
@@ -364,10 +375,10 @@ pip install -e ".[evaluation]"
 
 RAGAS is installed but cannot be imported. ragas (up to 0.4.3) imports
 `langchain_community.chat_models.vertexai`, which `langchain-community` 0.4.2
-deleted. Downgrade it:
+deleted; ragas 0.4.4 made that import optional. Upgrade ragas:
 
 ```bash
-pip install "langchain-community<0.4.2"
+pip install "ragas>=0.4.4"
 ```
 
 The evaluator reports the underlying import error in its `ImportError`
@@ -444,7 +455,7 @@ The evaluator queries a running LightRAG API server at `http://localhost:9621`. 
 ## 📝 Next Steps
 
 1. Start LightRAG API server
-2. Upload sample documents into LightRAG  throught  WebUI
+2. Upload sample documents into LightRAG  through  WebUI
 3. Run `python lightrag/evaluation/eval_rag_quality.py`
 4. Review results (JSON/CSV) in `results/` folder
 

@@ -177,7 +177,14 @@ async def test_hf_model_if_cache_runs_generate_off_the_event_loop_thread(
         ):
             return "<prompt>"
 
-        def __call__(self, text, return_tensors="pt", padding=True, truncation=True):
+        def __call__(
+            self,
+            text,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            add_special_tokens=True,
+        ):
             return {
                 "input_ids": FakeTensor([[1, 2, 3]]),
                 "attention_mask": FakeTensor([[1, 1, 1]]),
@@ -238,7 +245,14 @@ async def test_hf_model_if_cache_serializes_concurrent_generate_calls(
         ):
             return "<prompt>"
 
-        def __call__(self, text, return_tensors="pt", padding=True, truncation=True):
+        def __call__(
+            self,
+            text,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            add_special_tokens=True,
+        ):
             return {
                 "input_ids": FakeTensor([[1, 2, 3]]),
                 "attention_mask": FakeTensor([[1, 1, 1]]),
@@ -310,7 +324,14 @@ async def test_hf_model_if_cache_logs_and_repropagates_cancellation(
         ):
             return "<prompt>"
 
-        def __call__(self, text, return_tensors="pt", padding=True, truncation=True):
+        def __call__(
+            self,
+            text,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            add_special_tokens=True,
+        ):
             return {
                 "input_ids": FakeTensor([[1, 2, 3]]),
                 "attention_mask": FakeTensor([[1, 1, 1]]),
@@ -596,7 +617,14 @@ async def test_hf_embed_runs_forward_pass_off_the_event_loop_thread(hf_module):
             return self
 
     class _FakeTokenizer:
-        def __call__(self, texts, return_tensors="pt", padding=True, truncation=True):
+        def __call__(
+            self,
+            texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=None,
+        ):
             return _FakeTokenizerOutput(
                 {"input_ids": _FakeHidden(), "attention_mask": _FakeHidden()}
             )
@@ -666,7 +694,14 @@ async def test_hf_embed_runs_cpu_conversion_off_the_event_loop_thread(hf_module)
             return self
 
     class _FakeTokenizer:
-        def __call__(self, texts, return_tensors="pt", padding=True, truncation=True):
+        def __call__(
+            self,
+            texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=None,
+        ):
             return _FakeTokenizerOutput(
                 {"input_ids": _FakeHidden(), "attention_mask": _FakeHidden()}
             )
@@ -733,7 +768,14 @@ async def test_hf_embed_logs_and_repropagates_cancellation(hf_module, monkeypatc
             return self
 
     class _FakeTokenizer:
-        def __call__(self, texts, return_tensors="pt", padding=True, truncation=True):
+        def __call__(
+            self,
+            texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=None,
+        ):
             return _FakeTokenizerOutput(
                 {"input_ids": _FakeHidden(), "attention_mask": _FakeHidden()}
             )

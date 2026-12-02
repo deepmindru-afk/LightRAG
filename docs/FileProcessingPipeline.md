@@ -37,7 +37,7 @@ LIGHTRAG_PARSER=*:legacy-F
 
 ### 1.2 Recommended starting file-processing behavior
 
-No reliance on external document parsing services or on `VLM` vision models. Use the new built-in `Native` engine to parse `docx` documents with table (t) and equation (e) modality analysis enabled, paired with the `P` chunking strategy; other documents use the legacy content extractor paired with the more effective `R` chunking strategy.
+No reliance on external document parsing services or on `VLM` vision models. Use the built-in `Native` engine for supported `docx`, Markdown, and textpack files; table (t) and equation (e) analysis use the `EXTRACT` role, and `P` chunking works with any parser that produces structured sidecars. Other documents can use the legacy content extractor with `R` chunking.
 
 ```bash
 LIGHTRAG_PARSER=*:native-teP,*:legacy-R
@@ -45,7 +45,7 @@ LIGHTRAG_PARSER=*:native-teP,*:legacy-R
 
 ### 1.3 Enable multimodal processing capability
 
-Enabling multimodal processing requires the `MinerU` file parsing service and a `VLM` vision recognition model. Use `Native` to parse `docx` files; use `MinerU` to parse `pdf`, `office`, and various image files. All of the above files have image (i), table (t), and equation (e) modality analysis enabled and are paired with the `P` chunking strategy. Other documents fall back to the legacy content extractor paired with the `R` chunking strategy.
+External parsing can use the `MinerU` service for supported PDF, Office, and image files; `Native` supports `docx`, Markdown, and textpack. `P` chunking can use structured sidecars from any of these parsers. Image (i) analysis requires VLM when an eligible image is present; table (t) and equation (e) analysis use the `EXTRACT` role. Other documents can fall back to the legacy content extractor with `R` chunking.
 
 ```bash
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
@@ -124,8 +124,8 @@ Processing options control, on a per-file basis, the behavior with respect to mu
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `i` | Multimodal | Off | Enable image analysis (VLM) |
-| `t` | Multimodal | Off | Enable table analysis (VLM) |
-| `e` | Multimodal | Off | Enable equation analysis (VLM) |
+| `t` | Multimodal | Off | Enable table analysis with the `EXTRACT` role |
+| `e` | Multimodal | Off | Enable equation analysis with the `EXTRACT` role |
 | `!` | Pipeline | Off | Disable entity/relation extraction; do not build the knowledge graph (only the chunks vector index is kept; naive / mix retrieval still works) |
 | `F` | Chunking | Default | Fix / fixed-length chunking: legacy method, splits mechanically by fixed token length or by separator (no chunk overlap when splitting by separator) |
 | `R` | Chunking | - | Recursive / recursive character chunking (RecursiveCharacterTextSplitter@LangChain): takes a list of separators (default `["\n\n","\n","。","！","？","；","，"," ",""]`, ordered from strongest to weakest semantic boundary). Splits by paragraph (double newline) first; if a chunk is still over the token limit, falls back stepwise to single newline → Chinese sentence-ending punctuation (`。！？`) → Chinese mid-sentence punctuation (`；，`) → space → per-character split. **The default cascade includes Chinese punctuation**, letting Chinese / mixed Chinese-English documents split at semantic boundaries. English `.?!` is deliberately excluded (literal matching would mis-split `0.95` / `e.g.`). |
@@ -141,7 +141,7 @@ Different characters of processing options take effect at different stages of th
 
 | Option | Stage | Description |
 | :-: | --- | --- |
-| i/t/e | Analyzing (multimodal analysis) | Determines whether VLM summarization analysis is invoked on the images / tables / equations in the sidecar. **The extraction stage is unaffected**: the content extraction engine outputs `drawings.json` / `tables.json` / `equations.json` sidecar files based on what the document actually contains. As a result, simply tweaking the `i`/`t`/`e` options to trigger "re-analysis" can complete VLM later without re-parsing the original file. |
+| i/t/e | Analyzing (multimodal analysis) | Determines whether analysis is invoked on the images / tables / equations in the sidecar. Image analysis uses VLM; tables and equations use the `EXTRACT` role. **The extraction stage is unaffected**: the content extraction engine outputs `drawings.json` / `tables.json` / `equations.json` sidecar files based on what the document actually contains. Changing these options can run analysis on existing sidecars without re-parsing the original file. |
 | ! | Extraction (entity-relation extraction) | Skips entity/relation extraction and graph writing; chunks are still written to the vector store to retain naive / mix retrieval capabilities. |
 | F/R/V/P/C | Chunking (text chunking) | Determines which chunking strategy to use; does not affect the output of the parsing stage. |
 
@@ -239,7 +239,7 @@ Currently supported parameters (canonical name / short alias):
 
 | Parameter | Alias | Strategies | Type | Meaning |
 | --- | --- | --- | --- | --- |
-| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int (≥ 1) | Per-strategy chunk size |
+| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int (≥ 64) | Per-strategy chunk size |
 | `chunk_overlap_token_size` | `chunk_ol` | F / R / P / C | int (≥ 0) | Overlap between chunks (V has no overlap) |
 | `drop_references` | `drop_rf` | P | bool | Drop matching reference blocks before chunking, e.g. `paper.[-P(drop_rf=true)].pdf`. As a boolean it may be written bare: `paper.[-P(drop_rf)].pdf` means `drop_rf=true` |
 
@@ -320,6 +320,7 @@ Image export details:
 - Embedded images are exported to a `<base>.blocks.assets/` directory beside `blocks.jsonl`, supporting `png` `jpeg` `gif` `bmp` `tiff` `webp` `emf` `wmf`.
 - **SVG images**: when Word saves an SVG it stores both the vector `.svg` and a PNG raster fallback; native docx writes that **PNG fallback** (reading `<a:blip>`'s `r:embed`, which points at the PNG) and does not export the SVG vector original. For downstream VLM consumption PNG is usually sufficient, with no further rasterization needed. (Note this differs from the md path's "SVG rasterized via cairosvg" below: docx simply takes the PNG Word already generated.)
 - **VML / OLE objects** (legacy Word images, Visio diagrams, equation-editor previews, etc.): their rendered preview is exported via `v:imagedata`, commonly EMF/WMF, landing in the same assets directory; if the relationship is marked as an external link (`TargetMode="External"`), only the URL is recorded and no bytes are exported. **Note: EMF/WMF (and the previews of OLE objects such as Visio) can currently only be "extracted to disk" and cannot enter multimodal analysis** — the downstream VLM image analysis accepts only the raster formats `png` / `jpg` / `jpeg` / `gif` / `webp`, and other formats (EMF/WMF/SVG, etc.) are silently skipped (marked `skipped`; no error, and the rest of the document is unaffected). The exception is **equations**: they are stored as LaTeX text rather than images and are analyzed by the text (EXTRACT) role rather than the VLM, so they are processed normally.
+- **Text boxes and shapes**: a shape yields an image placeholder only when it holds a picture (a picture, or a shape filled with one). **Text typed inside a text box or a shape is not extracted** (labelled shapes, flowcharts drawn with Word shapes, WordArt, sidebars), and `legacy` skips it as well: a text box floats over the page, so where its text belongs in the reading order cannot be told from the document. For flowcharts and other content laid out with text boxes, convert the document to PDF and parse it with `mineru`, which reads the rendered page.
 
 #### docx Paragraph Provenance (paraId) Notice
 
@@ -613,6 +614,8 @@ All variables below are read into `addon_params["chunker"]` once when `LightRAG`
 
 They are grouped by the strategy they configure. A strategy-specific variable always outranks the global fallback for the same slot.
 
+**Minimum chunk size.** Every `chunk_token_size` slot, top-level and per strategy, must be at least `MIN_CHUNK_TOKEN_SIZE` (64). A smaller value is rejected as a misconfiguration wherever it enters: env and constructor fields when `LightRAG` is instantiated (so the server fails at startup), an `addon_params` replacement (the previous configuration stays in force), enqueue (caller-supplied `chunk_options=` or a nested `addon_params` edit), REST `chunking.params`, `LIGHTRAG_PARSER` rules at startup, and the filename hint of a new upload or scanned file. Hint parsing itself still accepts sizes down to 1, so a file ingested with an older, smaller hint keeps its canonical name (deletion and scan dedup still find it), and resuming that document does not fail. A snapshot persisted before this rule is not re-checked when it is processed, so an already enqueued document stays retryable. The chunker functions called directly only reject sizes below 1.
+
 #### Global fallbacks
 
 - **`CHUNK_SIZE`** — `1200`, int.
@@ -621,6 +624,8 @@ They are grouped by the strategy they configure. A strategy-specific variable al
   Overlap fallback. Fills a slot only when the strategy has neither its own env (`CHUNK_F_OVERLAP_SIZE` / `CHUNK_R_OVERLAP_SIZE` / `CHUNK_P_OVERLAP_SIZE`) nor the SDK path's `LightRAG(chunk_overlap_token_size=…)`.
 
 #### F — fixed length
+
+Windows are cut at character boundaries of the source (the same `Tokenizer.split_by_token_limit` the pre-embedding hard split uses), so a window never splits a multi-byte character and a chunk's content is always the source text it came from. A chunk's `tokens` counts its stored, whitespace-stripped content; because BPE attaches a space to the following word, a window whose leading space is stripped can count a token or two above `chunk_token_size`.
 
 - **`CHUNK_F_SIZE`** — unset, int.
   F's own `chunk_token_size`, outranking the top-level fallback (`CHUNK_SIZE` and the SDK path's `LightRAG(chunk_token_size=…)`). When unset, F inherits the top-level resolved value.
@@ -673,7 +678,7 @@ They are grouped by the strategy they configure. A strategy-specific variable al
 
 Upstream `SemanticChunker` embeds the **whole document** in a single call — one item per sentence window, so a request carries `N = sentence count` items and roughly `(2 x CHUNK_V_BUFFER_SIZE + 1) x document` tokens. No provider binding slices that list, so V bounds it itself:
 
-- **Items per request** are capped at `EMBEDDING_BATCH_NUM`. Set it to `0` or below only if you want to give up the bound entirely.
+- **Items per request** are capped at `EMBEDDING_BATCH_NUM`. It must be `1` or more: the same value is the vector-store flush batch size, so `0` or a negative value is refused at startup.
 - **Requests in flight** from one chunker call are capped at `EMBEDDING_FUNC_MAX_ASYNC`. This bounds a single call, not the deployment — cross-instance concurrency stays with the usual embedding limiter. Once one batch fails, no further batch is started.
 - **Per-window token length** is truncated on a **best-effort** basis to the embedding function's declared `max_token_size`. On the API server path that is `EMBEDDING_TOKEN_LIMIT` when set, and otherwise the binding's own default — every built-in binding declares one (`8192` for openai / azure_openai / ollama / jina / bedrock / lollms, `32000` for voyageai, `2048` for gemini), so leaving `EMBEDDING_TOKEN_LIMIT` unset does **not** hand the budget to `CHUNK_V_SIZE`. The effective `CHUNK_V_SIZE` is the fallback only when the `EmbeddingFunc` itself declares no limit — `max_token_size=None` or `0`, reachable from a direct SDK caller. "Best effort" is literal: the truncation uses LightRAG's general-purpose tokenizer, which need not be the embedding model's, and providers may rewrite the input afterwards (the OpenAI binding prepends its document prefix before running its own truncation). So `EMBEDDING_BATCH_NUM x limit` is a logical bound under LightRAG's tokenizer, never a promise about what the service receives; the provider's own native truncation, if any, applies independently.
 
@@ -709,7 +714,7 @@ Three layers of semantic guarantee:
 
 ### 5.4 Field Structure
 
-`addon_params["chunker"]` (instance field) keeps the sub-dictionaries of all four strategies as the runtime baseline; `full_docs[doc_id]["chunk_options"]` is a **slim snapshot** — at enqueue time, only the strategy sub-dictionary selected by `process_options` is kept (default F), and the parameters of other strategies are discarded, because the processing stage will not read them. When re-parsing, `process_options` and `chunk_options` are rewritten together, avoiding residue of old-strategy parameters.
+`addon_params["chunker"]` (instance field) keeps the sub-dictionaries for the four built-in strategies (F/R/V/P) as the runtime baseline; `C` uses the custom callback and the fixed-token fallback settings. `full_docs[doc_id]["chunk_options"]` is a **slim snapshot** — at enqueue time, only the strategy sub-dictionary selected by `process_options` is kept (default F), and the parameters of other strategies are discarded, because the processing stage will not read them. When re-parsing, `process_options` and `chunk_options` are rewritten together, avoiding residue of old-strategy parameters.
 
 **`addon_params["chunker"]` full baseline** (modifiable at runtime via SDK, affecting subsequent enqueues):
 
@@ -775,7 +780,7 @@ File enqueue and extraction results are written into `full_docs`:
 | `source_path` | The original path provided at enqueue time (written only when it contains a directory separator or is an absolute path), used by the `native` / `mineru` / `docling` parsers to locate the actual file. |
 | `parse_format` | Content format: `pending_parse`, `raw`, `lightrag`. |
 | `content` | When `raw`, holds the extracted text; when `pending_parse`, it is an empty string; when `lightrag`, holds the **complete merged text** starting with `{{LRdoc}}` (concatenated body segments of all `type=="content"` lines in `.blocks.jsonl`). At the parse stage, the reuse handler (`ReuseParser`) strips the prefix and hands it to the chunking_func, going through exactly the same code path as `raw`. |
-| `content_hash` | MD5 of the content, used for cross-filename deduplication. For `parse_format=raw`, takes the hash of text after `sanitize_text_for_encoding`; for `parse_format=lightrag`, takes the hash of the `*.blocks.jsonl` file; for `parse_format=pending_parse`, not written, filled in after extraction completes. |
+| `content_hash` | Cross-filename deduplication fingerprint (see §7.1). |
 | `lightrag_document_path` | When `parse_format=lightrag`, saves the path to the structured LightRAG Document; new records prefer to save the path relative to `INPUT_DIR`, e.g., `__parsed__/report.docx.parsed/report.blocks.jsonl`. Note that the subdirectories and the blocks filename in the path both use the canonicalized basename (without hint). |
 | `parse_engine` | The engine that actually completed extraction: `legacy`, `native`, `mineru`, `docling`. For files awaiting extraction, can also temporarily store the target engine. |
 | `process_options` | The original processing options string recorded at enqueue time (without engine name and the separator `-`), e.g., `"iet"`, `"R!"`, `"C"`, `""`. Downstream stages take this field as the authoritative source for deciding whether to enable image / table / equation analysis (`i/t/e`), whether to disable knowledge graph construction (`!`), and the chunking method (`F/R/V/P/C`). An empty string is equivalent to all defaults. |
@@ -792,12 +797,13 @@ File enqueue and extraction results are written into `full_docs`:
 
 - Original file archival: after `legacy` local extraction succeeds and enqueueing finishes, the original file is moved into the sibling `__parsed__` directory; `native` / `mineru` / `docling` keep the original file first for the pipeline to parse, and only move it to `__parsed__` after successful parsing and writing to `full_docs`. **When archived, the original filename (including `[hint]`) is preserved**, e.g., `report.[native-iet].docx` is archived as `__parsed__/report.[native-iet].docx`, making it easy to trace the user's original name and processing options.
 - Analysis result directory: structured parsing results are written into a subdirectory named with the **canonicalized filename** (with `[hint]` removed) plus the `.parsed` suffix, avoiding name conflicts with the archived original file and ensuring that the same logical document continues to point to the same directory when the filename hint or processing options change. For example, the analysis results of `report.docx`, `report.[native].docx`, and `report.[native-iet].docx` are all written into `__parsed__/report.docx.parsed/`.
-- Analysis result files: the LightRAG Document blocks file and sidecars are named with the canonicalized filename stem, e.g., `__parsed__/report.docx.parsed/report.blocks.jsonl`; the same directory may also contain `report.tables.json`, `report.drawings.json`, `report.equations.json`, and the `report.blocks.assets/` image asset directory. **Whether a sidecar is generated is determined by the document content**: the parser only writes the corresponding file when the document actually contains tables / images / equations. This is the only signal of modality availability — the engine does not need to declare capabilities in meta. The `i`/`t`/`e` options only determine whether the next stage invokes the VLM for summarization analysis on already-existing sidecars.
+- Analysis result files: the LightRAG Document blocks file and sidecars are named with the canonicalized filename stem, e.g., `__parsed__/report.docx.parsed/report.blocks.jsonl`; the same directory may also contain `report.tables.json`, `report.drawings.json`, `report.equations.json`, and the `report.blocks.assets/` image asset directory. **Whether a sidecar is generated is determined by the document content**: the parser only writes the corresponding file when the document actually contains tables / images / equations. This is the only signal of modality availability — the engine does not need to declare capabilities in meta. The `i`/`t`/`e` options determine whether the next stage analyzes existing sidecars: image analysis uses VLM, while table and equation analysis use the `EXTRACT` role.
 - When parsing fails, the original file is not moved, making it easy to fix the configuration and re-process.
 - When `/documents/scan` encounters a file with the same name that is already `PROCESSED`, the input file is treated as already processed and moved to `__parsed__`, not enqueued as a new document.
 - When `/documents/scan` finds multiple files that share the same canonicalized name in the same scan, **the file that claims the canonical source key first wins** (i.e. whichever the streaming directory walk reaches first). A scan-wide UNIQUE claim in the disposable disk spool archives every later variant with a warning before any candidate is persisted. For example, if both `abc.docx` and `abc.[native].docx` exist, only the one reached first is processed. A hint selects the engine and no longer grants scheduling priority.
 - When duplicate content hashes are found during scanning or parsing, the input file is likewise moved to `__parsed__`; this `doc_status` entry is kept as `FAILED duplicate` for tracking.
 - File moves only act on the current input file and do not overwrite or move existing document source files. If a file with the same name already exists at the destination, the system automatically appends `_001`, `_002`, etc., e.g., `report.pdf` is archived as `report_001.pdf`, `report_002.pdf`. If the analysis result directory name is already taken by a regular file, a number is also appended, e.g., `report.docx.parsed_001/`.
+- An archived name is therefore ambiguous when a document's own name already ends in `_NNN` or a 10+ digit timestamp: `__parsed__/report_001.pdf` is either the first archive of `report_001.pdf` or a numbered copy of `report.pdf`. Deleting with `delete_file=true` matches both readings, but keeps such a file (and records "Archived file kept" in the pipeline history) while the other source is still referenced by a document, or when that lookup fails. The accepted residue is that a file which could have gone is left behind; a live document's archived source is never removed. A kept file goes when the other source is itself deleted with `delete_file=true` later; one kept only because the lookup failed, while the other source has no document, stays until it is removed by hand.
 
 ### 6.3 Raw Artifact Bundles (`<base>.*_raw/`)
 
@@ -871,13 +877,19 @@ Uploads, directory scans and the text endpoints all deduplicate. Ingesting the s
 
 **Rule one: duplicate filename.** Only the filename itself is compared (no directory, no workspace path), so `/data/a.pdf`, `inputs/a.pdf` and `a.pdf` are the same name. Any recognized `[engine-options]` hint is stripped first, so `abc.docx`, `abc.[native].docx` and `abc.[native-iet].docx` all count as the same name; an unrecognized hint is not stripped, so `abc.[draft].docx` is still a different name. If `doc_status` already holds a record under that name, the attempt is a duplicate **whatever state that record is in — `PENDING`, `PARSING`, `ANALYZING`, `PROCESSING`, `FAILED` or `PROCESSED`**.
 
-**Rule two: duplicate content.** What is compared is the **extracted text**, not the raw file bytes. Rename the file, or convert it to another format — as long as the extraction produces the same content it is still a duplicate. The value depends on the content format:
+**Rule two: duplicate content.** What is compared is the **extracted text**, not the raw file bytes, plus, for sidecar documents, the local images that text references. Rename the file, or convert it to another format — as long as the extraction produces the same content it is still a duplicate. The value depends on the content format:
 
 | `parse_format` | The content hash comes from |
 | --- | --- |
-| `raw` | MD5 of the text after encoding sanitization |
-| `lightrag` | MD5 of the sidecar's `*.blocks.jsonl` file (relative paths resolve against `INPUT_DIR`) |
+| `raw` | MD5 of the normalized text after control-character and surrogate cleanup. HTML escapes are preserved. Direct text insertion also trims outer whitespace. |
+| `lightrag` | MD5 of the normalized merged text when it references no local images. Otherwise, SHA-256 over a version tag, the normalized text digest and the digests of the sidecar drawings' local image files in drawing-ID order. |
 | `pending_parse` | Not computed yet; filled in once parsing actually completes (so empty content cannot cause a false match) |
+
+When native DOCX extraction skips an embedded image because of a byte limit or a read failure, the pipeline writes `incomplete:<doc_id>` and skips cross-filename content deduplication for that parse. Filename checks still apply.
+
+Images inside native DOCX table cells are not sidecar drawings, so their bytes are not hashed; the table body keeps their asset path, which still names the document. Such a document never matches a copy under another name: the renamed copy is ingested again instead of being rejected. Likewise, an image that MinerU or Docling did not deliver has no local file and contributes only its placeholder text.
+
+Existing image-bearing documents retain their previous text-only fingerprint until reparsed. After an upgrade, an identical file under a new name can therefore be accepted once.
 
 That also decides *when* the content check happens: `legacy` extracts text locally and can check at enqueue time; `native` / `mineru` / `docling` can only check once parsing has really finished, and at that point the attempt **stops before anything is built** — no chunking, no entity extraction, no graph writes — and the `full_docs` row written for this attempt is deleted.
 
@@ -1074,7 +1086,7 @@ What each offline tool can and cannot repair:
 
 | Tool | Source of truth and what it repairs | What it cannot repair | Cost |
 | --- | --- | --- | --- |
-| `python -m lightrag.tools.kg_integrity_repair` | Walks graph → chunk `source_id` → `text_chunks` → `full_doc_id` to rebuild missing or unusable `full_entities` / `full_relations` anchor rows; can also write empty anchor rows for a document that genuinely owns nothing | Graph↔VDB drift, `doc_status` / `full_docs` themselves, custom-chunk journals, the fence itself | Never calls the LLM or embedder — effectively free |
+| `python -m lightrag.tools.kg_integrity_repair` | Walks graph → chunk provenance (`entity_chunks` / `relation_chunks` ∪ capped `source_id`) → `text_chunks` → `full_doc_id` to rebuild missing or unusable `full_entities` / `full_relations` anchor rows; can also write empty anchor rows for a document that genuinely owns nothing | Graph↔VDB drift, `doc_status` / `full_docs` themselves, custom-chunk journals, the fence itself | Never calls the LLM or embedder — effectively free |
 | `lightrag-rebuild-vdb` | Drops and rebuilds `entities_vdb` / `relationships_vdb` from the graph and `chunks_vdb` from `text_chunks`; also clears reverse orphans (present in the vector store, absent from the graph), which incremental repair cannot do | Anchor rows, `doc_status`, the correctness of the graph itself, the fence itself | A full re-embed — real money |
 
 Two ordering traps; getting them backwards turns repairable data into unrepairable data:
@@ -1109,7 +1121,7 @@ Parse queues are **created dynamically from the registry's `ParserSpec.queue_gro
 | `MAX_PARALLEL_PARSE_NATIVE` | `5` | N1: concurrent workers for native parsing (docx / pdf / txt, all local) | Pure CPU with a low memory footprint; scale with core count |
 | `MAX_PARALLEL_PARSE_MINERU` | `1` | N2: concurrent workers for MinerU parsing | MinerU is GPU/CPU heavy, so the default uses a single worker. Raise to 2-3 for a local deployment with enough VRAM, or higher against MinerU's official cloud service (subject to its quota) |
 | `MAX_PARALLEL_PARSE_DOCLING` | `1` | N3: concurrent workers for Docling parsing | Docling is equally resource-sensitive, so the default uses a single worker. Raise to 2-3 for a local deployment with enough CPU/GPU |
-| `MAX_PARALLEL_ANALYZE` | `5` | N4: concurrent workers for multimodal analysis (VLM image / table descriptions) | Consumes VLM quota directly. Keep ≤ the VLM service's concurrency limit. Inside each document, items run at most `2 ×` the role's concurrency at a time (§4.5) |
+| `MAX_PARALLEL_ANALYZE` | `5` | N4: concurrent workers for multimodal analysis (VLM image analysis, `EXTRACT`-role table/equation analysis) | Images consume VLM quota and tables/equations consume Extract-role quota; keep it within both providers' concurrency limits. Inside each document, items run at most `2 ×` the serving role's concurrency at a time (§4.5) |
 | `MAX_ASYNC_LLM` | `4` | Base LLM concurrency and N5's per-document task basis | For one document, chunk entity/relation extraction runs at most `MAX_ASYNC_LLM` tasks concurrently; each entity-merge or relation-merge phase runs at most `2 × MAX_ASYNC_LLM` tasks. `EXTRACT_MAX_ASYNC_LLM`, when set, independently limits actual Extract-role LLM requests and does not change these task limits |
 | `MAX_PARALLEL_INSERT` | `3` | N5: concurrent documents in the entity/relation extraction + ingestion stage | `MAX_ASYNC_LLM / 3` is a good rule of thumb, in the 2~10 range. It controls the number of documents, not the per-document chunk or merge task limits. The same value also backs an `asyncio.Semaphore` as a second constraint (worker count equals the semaphore value) |
 | `QUEUE_SIZE_PARSE` | `20` | Input queue length for parse (native/MinerU/Docling) | Rarely needs tuning. The queue holds only lightweight doc_ids (large document bodies are stripped before analyze), and it just bounds how many documents the pipeline pre-dispatches to parse workers |
@@ -1130,8 +1142,8 @@ Parse queues are **created dynamically from the registry's `ParserSpec.queue_gro
 
 - Many PDFs + local MinerU on a single GPU: `MAX_PARALLEL_PARSE_MINERU=1`, `MAX_PARALLEL_ANALYZE=5`, `MAX_PARALLEL_INSERT=3` (the defaults; raise MINERU only after verifying available VRAM).
 - Many PDFs + MinerU's cloud service: `MAX_PARALLEL_PARSE_MINERU=3~5` (per your cloud quota), everything else default.
-- Pure docx / txt (native only): `MAX_PARALLEL_PARSE_NATIVE=10`, with `MAX_PARALLEL_INSERT` derived from `MAX_ASYNC_LLM/3`.
-- Visible Extract-role LLM rate limiting: lower `EXTRACT_MAX_ASYNC_LLM` (or `MAX_ASYNC_LLM` when no override is set) to cap provider requests; lower `MAX_PARALLEL_INSERT` as well if fewer in-flight documents or lower memory use is needed. `MAX_PARALLEL_ANALYZE` controls the separate VLM stage.
+- Native-supported docx / Markdown / textpack files: `MAX_PARALLEL_PARSE_NATIVE=10`, with `MAX_PARALLEL_INSERT` derived from `MAX_ASYNC_LLM/3`.
+- Visible Extract-role LLM rate limiting: lower `EXTRACT_MAX_ASYNC_LLM` (or `MAX_ASYNC_LLM` when no override is set) to cap provider requests; lower `MAX_PARALLEL_INSERT` as well if fewer in-flight documents or lower memory use is needed. `MAX_PARALLEL_ANALYZE` controls the separate multimodal analysis stage, whose table and equation items also call the Extract role.
 
 ### 8.7 Admission and Request Limits
 
@@ -1156,7 +1168,7 @@ Three more knobs belong to the pipeline itself rather than to request admission:
 
 ## 9. Pipeline Resume Rules at Startup
 
-Each time `apipeline_process_enqueue_documents` starts up, it pulls all documents in `PARSING` / `ANALYZING` / `PROCESSING` / `PENDING` / `FAILED` to continue processing. The resume path **branches by "whether content has been extracted"**, ensuring that any document, regardless of its previous progress, has an idempotent result when resumed under the current `process_options`.
+Each time `apipeline_process_enqueue_documents` starts up, it resumes documents in `PARSING` / `ANALYZING` / `PROCESSING` / `PENDING`. `FAILED` documents are not resumed automatically; they require an explicit manual retry. The resume path **branches by "whether content has been extracted"**, ensuring that recoverable interrupted documents continue under the current `process_options`.
 
 The resume rule only applies to documents whose `doc_id` already exists in `doc_status`. New files joining the queue require the file dedup logic in §7, to avoid new files squeezing out the records of files whose content has already been successfully extracted.
 
@@ -1200,7 +1212,7 @@ Go through the full pipeline (registry-dispatched parsing `get_parser(engine).pa
 | Document FAILED with "VLM analysis required but VLM role is not available" | `i` is enabled and an image passed the pre-filters while no VLM is configured (§4.3) | Set `VLM_PROCESS_ENABLE=true` with a vision-capable binding, **or** delete the document and re-upload it with `te` — retrying will not drop `i` |
 | Some images are analyzed, others silently are not | Non-raster format, below `VLM_MIN_IMAGE_PIXEL`, or above `VLM_MAX_IMAGE_BYTES` (§4.3) | Read the item's `llm_analyze_result` message; raise the byte cap if the image is legitimate |
 | Multimodal items fail on a token budget | The surrounding budgets leave too little for the item itself (§4.4) | Raise `MAX_EXTRACT_INPUT_TOKENS`, or lower `SURROUNDING_LEADING_MAX_TOKENS` / `SURROUNDING_TRAILING_MAX_TOKENS` |
-| `P` was requested but the chunks look like `R` output | No structured `LightRAG Document` was produced, so `P` degraded (§2.7, §3.2) | Route the file to `native` / `mineru` / `docling` instead of `legacy` |
+| `P` was requested but the chunks look like `R` output | No structured `LightRAG Document` was produced, so `P` degraded (§2.7, §3.2) | Route the file to a parser that produces structured sidecars (`native`, `mineru`, or `docling`) instead of `legacy` |
 | Document FAILED with "blocks.jsonl at … is corrupt" | The `blocks.jsonl` sidecar exists but holds malformed JSON, invalid UTF-8, or a content row without a string `content` field, so `P` refuses to chunk it (§2.7) | Delete the document and upload it again so the parser regenerates the sidecar — retrying reuses the damaged sidecar and fails the same way. If it recurs, check the storage under `*.parsed/` |
 | Headings are wrong in a `.docx`, so `P` splits badly | The document's Word outline is unreliable | Try `native(smart_heading=true)` (§3.3): re-upload the file with a `report.[native(smart_heading)].docx` hint and read `<name>.smart_audit.json` in its `.parsed/` directory. The parser CLI cannot run smart_heading yet (it has no way to pass engine params and no LLM for the title-block judgement). A document below `DOCX_SMART_MIN_TOKENS` (1800) is skipped, logged as `[smart_heading] skipped` |
 | Log notes that paragraphs lack `paraId` | Produced by LibreOffice / WPS / older Word (§3.3) | Informational. Re-save in Word 2013+ only if you need paragraph-level provenance |
@@ -1212,7 +1224,7 @@ Go through the full pipeline (registry-dispatched parsing `get_parser(engine).pa
 | Cancel was clicked and a batch of documents turned `FAILED` | Documents already taken into the batch are marked FAILED on cancellation (§8.2) | Retry with `POST /documents/scan` or `POST /documents/reprocess_failed`; finished documents are unaffected |
 | Cancel was clicked but the pipeline is still running | Cancellation is cooperative and never interrupts an LLM call already in flight (§8.2) | Wait for the current stage to end; `cancellation_requested` in `GET /documents/pipeline_status` confirms the request arrived |
 | Documents stuck at `PROCESSING` / `PARSING` after a restart | Interrupted states recover automatically, but starting the server does not itself trigger a run (§8.2) | Call `POST /documents/scan` once, or upload any file to trigger one |
-| Changed the engine or the options, but the output is unchanged | Both the engine and `process_options` are frozen into the doc-status record at enqueue. Automatic resume and `/documents/reprocess_failed` reuse the stored values; editing `LIGHTRAG_PARSER` or a hint affects new uploads only (§8.3, §9.3) | Delete the document (with "also delete file") and upload it again |
+| Changed the engine or the options, but the output is unchanged | Both the engine and `process_options` are frozen into the doc-status record at enqueue. Resume and `/documents/reprocess_failed` reuse the stored values; editing `LIGHTRAG_PARSER` or a hint affects new uploads only (§8.3, §9.3) | Delete the document (with "also delete file") and upload it again |
 | An external engine keeps returning stale output after fixing its service config | The raw-artifact bundle cache was hit (§6.3) | Set the matching `LIGHTRAG_FORCE_REPARSE_*` flag (§3.7), or delete the document with "also delete file" |
 | A scanned PDF fails with "extracted no usable text" | `legacy` cannot read a PDF with no text layer (§3.2) | Route it to `mineru` or `docling` with OCR enabled |
 | MinerU rejects a multi-segment page range | Multi-segment ranges require `official` mode; `local` accepts a single page or one simple range (§3.6) | Use a single range under `local`, or switch modes |

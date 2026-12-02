@@ -6,7 +6,9 @@ Locks in the contract that:
 - ``w:commentRangeStart`` / ``w:commentRangeEnd`` / ``w:commentReference`` /
   ``w:annotationRef`` markers are dropped,
 - tables whose every cell is whitespace-only are omitted from the parser
-  output (no ``<table>`` placeholder, so no IRTable downstream).
+  output (no ``<table>`` placeholder, so no IRTable downstream),
+- an image inside ``mc:AlternateContent`` keeps its placeholder, and a
+  wrapped text box or plain shape yields none.
 
 These were previously emergent properties (skip lists in two places + a
 run-level white-list); regressions now fail loudly.
@@ -15,6 +17,7 @@ run-level white-list); regressions now fail loudly.
 from __future__ import annotations
 
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from docx import Document
@@ -178,6 +181,35 @@ def test_paragraph_drops_comment_markers_but_keeps_surrounding_text() -> None:
     assert extract_paragraph_content(para, PARAGRAPH_NS) == "visible"
 
 
+# Run elements that stand for a character: a carriage return, an absolute
+# position tab and a non-breaking hyphen. Each one used to vanish and join the
+# text around it ("line oneline two", "ReportPage 1", "COVID19").
+_CHARACTER_RUN_ELEMENTS = [
+    pytest.param(
+        "<w:t>line one</w:t><w:cr/><w:t>line two</w:t>", "line one\nline two", id="cr"
+    ),
+    pytest.param(
+        '<w:t>Report</w:t><w:ptab w:relativeTo="margin" w:alignment="right"'
+        ' w:leader="none"/><w:t>Page 1</w:t>',
+        "Report\tPage 1",
+        id="ptab",
+    ),
+    pytest.param(
+        "<w:t>COVID</w:t><w:noBreakHyphen/><w:t>19</w:t>",
+        "COVID-19",
+        id="noBreakHyphen",
+    ),
+]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(("run_xml", "expected"), _CHARACTER_RUN_ELEMENTS)
+def test_paragraph_keeps_character_run_elements(run_xml: str, expected: str) -> None:
+    para = _p(f"<w:r>{run_xml}</w:r>")
+
+    assert extract_paragraph_content(para, PARAGRAPH_NS) == expected
+
+
 # --- table-cell walker (table_extractor.extract_paragraph_content_table) ---
 
 
@@ -193,6 +225,107 @@ def test_table_cell_drops_w_del_content() -> None:
     para = _p("<w:del><w:r><w:t>removed</w:t></w:r></w:del>")
 
     assert extract_paragraph_content_table(para, qn) == ""
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(("run_xml", "expected"), _CHARACTER_RUN_ELEMENTS)
+def test_table_cell_keeps_character_run_elements(run_xml: str, expected: str) -> None:
+    para = _p(f"<w:r>{run_xml}</w:r>")
+
+    assert extract_paragraph_content_table(para, qn) == expected
+
+
+# --- mc:AlternateContent, both walkers ---------------------------------------
+#
+# Word wraps every shape, text box and group in mc:AlternateContent: mc:Choice
+# holds the current w:drawing, mc:Fallback a legacy w:pict. The wrapper used to
+# be skipped whole, so a picture used as a shape fill left no placeholder.
+
+_AC_NS = (
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:v="urn:schemas-microsoft-com:vml"'
+)
+_AC_IMAGE_DRAWING = (
+    '<w:drawing><wp:inline><wp:docPr id="7" name="Filled Shape"/>'
+    '<a:blip r:embed="rId9"/></wp:inline></w:drawing>'
+)
+_AC_TEXT_BOX_DRAWING = (
+    '<w:drawing><wp:anchor><wp:docPr id="8" name="Text Box 8"/>'
+    "<w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent>"
+    "</wp:anchor></w:drawing>"
+)
+_AC_IMAGE_PICT = (
+    '<w:pict><v:shape id="s1" alt="legacy fig"><v:imagedata r:id="rId3"/>'
+    "</v:shape></w:pict>"
+)
+_AC_TEXT_BOX_PICT = '<w:pict><v:shape id="s2" alt="legacy box"/></w:pict>'
+
+
+def _alternate_content(choice: str | None, fallback: str) -> str:
+    choice_xml = f'<mc:Choice Requires="wps">{choice}</mc:Choice>' if choice else ""
+    return (
+        f"<w:t>before</w:t><mc:AlternateContent {_AC_NS}>{choice_xml}"
+        f"<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+    )
+
+
+def _paragraph_walker(para) -> str:
+    return extract_paragraph_content(para, PARAGRAPH_NS)
+
+
+def _table_cell_walker(para) -> str:
+    return extract_paragraph_content_table(para, qn)
+
+
+_FILLED_SHAPE = 'before<drawing id="7" name="Filled Shape" />'
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("walker", "run_xml", "expected"),
+    [
+        # The Choice wins: reading the Fallback too, or instead, shows "s1".
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="paragraph-choice-image",
+        ),
+        pytest.param(
+            _table_cell_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="table-cell-choice-image",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_IMAGE_PICT),
+            'before<drawing id="s1" name="legacy fig" />',
+            id="fallback-only-image",
+        ),
+        # No image reference: no placeholder, and the shown branch is not
+        # replaced by the other one's image.
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_TEXT_BOX_DRAWING, _AC_IMAGE_PICT),
+            "before",
+            id="choice-text-box",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_TEXT_BOX_PICT),
+            "before",
+            id="fallback-only-text-box",
+        ),
+    ],
+)
+def test_alternate_content_yields_placeholders_for_images_only(
+    walker, run_xml: str, expected: str
+) -> None:
+    assert walker(_p(f"<w:r>{run_xml}</w:r>")) == expected
 
 
 @pytest.mark.offline
@@ -460,7 +593,8 @@ def test_wrapped_continuation_cell_keeps_vertical_merge(
 def test_wrapped_row_counts_like_a_direct_row(wrapper: str) -> None:
     document = Document()
     table = _filled_table(document, 3, 2)
-    table.rows[2]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    for row in table.rows:
+        row._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
     _wrap(table.rows[1]._tr, wrapper)
 
     result = _saved_table_metadata(document)
@@ -470,7 +604,8 @@ def test_wrapped_row_counts_like_a_direct_row(wrapper: str) -> None:
         ["r1c0", "r1c1"],
         ["r2c0", "r2c1"],
     ]
-    assert result["header_indices"] == [2]
+    # Skipping the wrapped row would give [0, 1].
+    assert result["header_indices"] == [0, 1, 2]
 
 
 def _wrap_in_placeholder(element) -> None:
@@ -546,6 +681,83 @@ def test_placeholder_cell_content_is_not_extracted(
     assert result["para_ids"][0][1] == "0000000C"
     assert all("r0c1" not in entry for entry in touched)
     assert any("r0c0" in entry for entry in touched)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("with_numbering", [False, True])
+def test_nested_table_text_is_part_of_its_cell(with_numbering: bool) -> None:
+    class NoLabelResolver:
+        def reset_tracking_state(self) -> None:
+            pass
+
+        def get_label(self, para_elem) -> str:
+            return ""
+
+    document = Document()
+    table = _filled_table(document, 1, 2)
+    cell = table.cell(0, 1)
+    cell.paragraphs[0].text = "Contacts"
+    nested = _filled_table(cell, 3, 2)
+    # A vertical merge in the nested table, and an empty row left out.
+    nested.cell(0, 0).merge(nested.cell(1, 0)).text = "Office"
+    _populate_cell(nested.cell(0, 1), "Phone")
+    _populate_cell(nested.cell(1, 1), "Email")
+    for column in range(2):
+        _populate_cell(nested.cell(2, column), "")
+    cell.add_paragraph("Updated 2024")
+
+    result = _saved_table_metadata(
+        document, numbering_resolver=NoLabelResolver() if with_numbering else None
+    )
+
+    assert result["rows"] == [
+        ["r0c0", "Contacts\nOffice\tPhone\nOffice\tEmail\nUpdated 2024"]
+    ]
+
+
+@pytest.mark.offline
+def test_nested_table_list_does_not_continue_into_its_cell(tmp_path) -> None:
+    """Two numIds of one abstractNum: the cell's list goes 1. 2. 3. around a
+    nested table numbered with the other numId, which must not take it over."""
+    document = Document()
+    numbering = document.part.numbering_part.element
+    numbering.append(
+        etree.fromstring(
+            f'<w:abstractNum xmlns:w="{W_NS}" w:abstractNumId="44">'
+            '<w:lvl w:ilvl="0"><w:start w:val="1"/>'
+            '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>'
+            "</w:lvl></w:abstractNum>"
+        )
+    )
+    for num_id in ("44", "45"):
+        numbering.append(
+            etree.fromstring(
+                f'<w:num xmlns:w="{W_NS}" w:numId="{num_id}">'
+                '<w:abstractNumId w:val="44"/></w:num>'
+            )
+        )
+
+    def numbered(para, num_id: str) -> None:
+        para._p.get_or_add_pPr().append(
+            etree.fromstring(
+                f'<w:numPr xmlns:w="{W_NS}"><w:ilvl w:val="0"/>'
+                f'<w:numId w:val="{num_id}"/></w:numPr>'
+            )
+        )
+
+    cell = document.add_table(rows=1, cols=1).cell(0, 0)
+    cell.paragraphs[0].text = "one"
+    numbered(cell.paragraphs[0], "44")
+    numbered(cell.add_paragraph("two"), "44")
+    inner = cell.add_table(rows=1, cols=1).cell(0, 0)
+    inner.paragraphs[0].text = "inner"
+    numbered(inner.paragraphs[0], "45")
+    numbered(cell.add_paragraph("three"), "44")
+    path = tmp_path / "nested-list.docx"
+    document.save(path)
+
+    content = "".join(block["content"] for block in extract_docx_blocks(str(path)))
+    assert "1. one\\n2. two\\n1. inner\\n3. three" in content
 
 
 # --- end-to-end: every heading becomes its own block ----------------------
@@ -757,6 +969,146 @@ def test_empty_tables_are_skipped(tmp_path) -> None:
         "must be dropped before the placeholder is emitted"
     )
     assert any('"A"' in b["content"] and '"B"' in b["content"] for b in blocks)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("value", "repeats"),
+    [
+        ("0", False),
+        ("false", False),
+        ("off", False),
+        ("1", True),
+    ],
+)
+def test_docx_table_header_respects_explicit_value(
+    tmp_path: Path, value: str, repeats: bool
+) -> None:
+    doc = Document()
+    table = doc.add_table(rows=3, cols=2)
+    rows = [["Department", "Amount"], ["Operations", "100"], ["Inventory", "200"]]
+    for row, values in zip(table.rows, rows):
+        for cell, text in zip(row.cells, values):
+            _populate_cell(cell, text)
+
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    flag = OxmlElement("w:tblHeader")
+    flag.set(qn("w:val"), value)
+    table.rows[1]._tr.get_or_add_trPr().append(flag)
+    path = tmp_path / "headers.docx"
+    doc.save(path)
+
+    (block,) = extract_docx_blocks(str(path))
+
+    assert block["table_headers"] == [rows[:2] if repeats else rows[:1]]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("marked", "expected"),
+    [
+        ((0, 1), [0, 1]),
+        ((0, 2), [0]),
+        ((1,), []),
+    ],
+)
+def test_docx_table_header_rows_start_at_the_first_row(
+    marked: tuple[int, ...], expected: list[int]
+) -> None:
+    # Word repeats only the marked rows contiguous with the first row; a
+    # marked row below an unmarked one is ignored (ISO/IEC 29500-1 tblHeader).
+    document = Document()
+    table = _filled_table(document, 3, 2)
+    for idx in marked:
+        table.rows[idx]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+
+    assert _saved_table_metadata(document)["header_indices"] == expected
+
+
+@pytest.mark.offline
+def test_docx_table_without_leading_header_row_has_no_table_headers(
+    tmp_path: Path,
+) -> None:
+    doc = Document()
+    table = doc.add_table(rows=3, cols=2)
+    rows = [["Department", "Amount"], ["Operations", "100"], ["Inventory", "200"]]
+    for row, values in zip(table.rows, rows):
+        for cell, text in zip(row.cells, values):
+            _populate_cell(cell, text)
+    table.rows[2]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    path = tmp_path / "late-header.docx"
+    doc.save(path)
+
+    (block,) = extract_docx_blocks(str(path))
+
+    assert block.get("table_headers", [None]) == [None]
+
+
+def _one_row_table_with_first_cell_span(span_val: str | None):
+    """A 1x3 table (A, B, C) whose first cell carries ``w:gridSpan``.
+
+    ``span_val=None`` emits the element without ``w:val``.
+    """
+    doc = Document()
+    table = doc.add_table(rows=1, cols=3)
+    for cell, text in zip(table.rows[0].cells, "ABC"):
+        _populate_cell(cell, text)
+    grid_span = OxmlElement("w:gridSpan")
+    if span_val is not None:
+        grid_span.set(qn("w:val"), span_val)
+    table.rows[0].cells[0]._tc.get_or_add_tcPr().append(grid_span)
+    return table
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("span_val", ["1", "0", None, "abc"])
+def test_table_grid_span_below_one_or_malformed_is_one_column(span_val) -> None:
+    """A ``w:gridSpan`` below 1, missing its value, or non-integer must not
+    shift, overwrite, or drop cells, nor fail the document."""
+    table = _one_row_table_with_first_cell_span(span_val)
+
+    assert TableExtractor.extract(table) == [["A", "B", "C"]]
+
+
+@pytest.mark.offline
+def test_table_grid_span_valid_merge_still_advances() -> None:
+    doc = Document()
+    table = doc.add_table(rows=1, cols=3)
+    merged = table.rows[0].cells[0].merge(table.rows[0].cells[1])
+    _populate_cell(merged, "AB")
+    _populate_cell(table.rows[0].cells[2], "C")
+
+    assert TableExtractor.extract(table) == [["AB", "", "C"]]
+
+
+@pytest.mark.offline
+def test_table_grid_span_past_the_grid_keeps_first_cell() -> None:
+    """An oversized span only pushes the remaining cells off the grid."""
+    table = _one_row_table_with_first_cell_span("999999999")
+
+    assert TableExtractor.extract(table) == [["A", "", ""]]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "before_val",
+    [
+        "0",
+        "-2",
+    ],
+)
+def test_table_grid_before_below_zero_or_malformed_skips_nothing(
+    before_val,
+) -> None:
+    """``w:gridBefore`` shares the gridSpan parsing with a floor of 0."""
+    document = Document()
+    table = _filled_table(document, 1, 3)
+    node = OxmlElement("w:gridBefore")
+    if before_val is not None:
+        node.set(qn("w:val"), before_val)
+    table.rows[0]._tr.get_or_add_trPr().append(node)
+
+    assert _saved_table_metadata(document)["rows"] == [["r0c0", "r0c1", "r0c2"]]
 
 
 # --- invalid (non-ZIP) .docx files surface an accurate error ---------------

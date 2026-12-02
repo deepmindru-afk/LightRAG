@@ -142,6 +142,8 @@ from lightrag.utils_pipeline import (
     archive_source_after_full_docs_sync,
     build_chunks_dict_from_chunking_result,
     chunk_fields_from_status_doc,
+    INCOMPLETE_CONTENT_HASH_PREFIX,
+    compute_parsed_content_hash,
     compute_text_content_hash,
     doc_status_custom_chunk_patch,
     doc_status_field,
@@ -159,6 +161,7 @@ from lightrag.utils_pipeline import (
     resolve_existing_doc_source,
     resolve_doc_file_path,
     resolve_doc_status_parse_engine,
+    SIDECAR_LOCATION_UNKNOWN,
     source_candidate_set_lock,
     strip_lightrag_doc_prefix,
 )
@@ -1035,12 +1038,21 @@ class _PipelineMixin:
             from lightrag.parser.routing import (
                 resolve_chunk_options,
                 slim_chunk_options,
+                validate_chunk_token_sizes,
             )
 
             doc_options = _process_options_at(index)
             if chunk_options is not None:
-                return slim_chunk_options(chunk_options[index], doc_options)
-            return resolve_chunk_options(self.addon_params, process_options=doc_options)
+                snapshot = slim_chunk_options(chunk_options[index], doc_options)
+            else:
+                snapshot = resolve_chunk_options(
+                    self.addon_params, process_options=doc_options
+                )
+            # Enqueue is the last ingress before the snapshot is frozen: it
+            # catches a caller-supplied ``chunk_options=`` and a nested
+            # ``addon_params`` mutation that bypassed the init-time check.
+            validate_chunk_token_sizes(snapshot)
+            return snapshot
 
         # 1. Validate ids and build contents (when lightrag: no content dedup, content may be empty)
         if ids is not None:
@@ -1144,27 +1156,29 @@ class _PipelineMixin:
 
         # ``ids`` outranks ``docs_format`` by design: explicit ids mark the
         # SDK raw direct-insert path (ainsert), which always enqueues the
-        # sanitized body as RAW. pending_parse (server upload) never passes
-        # ids, so the two never legitimately combine.
-        if ids is not None:
+        # body as RAW. pending_parse (server upload) never passes ids, so the
+        # two never legitimately combine.
+        #
+        # RAW bodies get the upload path's cleanup (control characters and
+        # surrogates removed, outer whitespace trimmed) and are never
+        # ``html.unescape``d: ``&section=2`` in a URL and ``&lt;b&gt;`` in a
+        # code sample are the document's own text. Accepted residue: text
+        # stored by an earlier release had its entities decoded, so the same
+        # text inserted again now hashes differently -- content deduplication
+        # and the content-derived doc id do not match the old row, and a second
+        # copy is created rather than anything being lost. Delete the old
+        # document to drop the copy.
+        if ids is not None or docs_format == FULL_DOCS_FORMAT_RAW:
             for i, doc in enumerate(input):
-                cleaned_content = sanitize_text_for_encoding(doc)
-                _add_content(
-                    i,
-                    cleaned_content,
-                    FULL_DOCS_FORMAT_RAW,
-                )
-        elif docs_format == FULL_DOCS_FORMAT_PENDING_PARSE:
+                cleaned_content = strip_control_characters(doc).strip()
+                _add_content(i, cleaned_content, FULL_DOCS_FORMAT_RAW)
+        else:
             for i, doc in enumerate(input):
                 _add_content(
                     i,
                     doc or "",
                     FULL_DOCS_FORMAT_PENDING_PARSE,
                 )
-        else:
-            for i, doc in enumerate(input):
-                cleaned_content = sanitize_text_for_encoding(doc)
-                _add_content(i, cleaned_content, FULL_DOCS_FORMAT_RAW)
 
         # 2. Generate document initial status (without content)
         def _initial_doc_status(
@@ -5113,15 +5127,28 @@ class _PipelineMixin:
                 doc_process_opts = parse_process_options(
                     (content_data or {}).get("process_options", "")
                 )
-                chunking_context = ChunkingContext(
-                    doc_id=doc_id,
-                    file_path=str(file_path),
-                    sidecar_location=(content_data or {}).get("sidecar_location"),
-                    parse_format=(content_data or {}).get("parse_format")
-                    or FULL_DOCS_FORMAT_RAW,
-                    parse_engine=(content_data or {}).get("parse_engine"),
-                    process_options=(content_data or {}).get("process_options") or "",
-                )
+
+                def build_chunking_context() -> ChunkingContext:
+                    """Describe this document to a custom chunking callback.
+
+                    Call it only where user-supplied code runs: built-in
+                    chunkers and the C fallback to fixed-token never build a
+                    context. An absent, empty or unknown-source sidecar
+                    location arrives as ``None``; any other value, a non-local
+                    scheme included, is passed through verbatim.
+                    """
+                    row = content_data or {}
+                    sidecar_location = row.get("sidecar_location") or None
+                    if sidecar_location == SIDECAR_LOCATION_UNKNOWN:
+                        sidecar_location = None
+                    return ChunkingContext(
+                        doc_id=doc_id,
+                        file_path=str(file_path),
+                        sidecar_location=sidecar_location,
+                        parse_format=row.get("parse_format") or FULL_DOCS_FORMAT_RAW,
+                        parse_engine=row.get("parse_engine") or None,
+                        process_options=row.get("process_options") or "",
+                    )
 
                 # Resume guard: if content was already extracted under
                 # earlier process_options, purge stale chunks + KG before
@@ -5316,6 +5343,10 @@ class _PipelineMixin:
                             logger.info(
                                 f"Chunking C(custom): {chunk_opts_str}, doc_id: {doc_id}"
                             )
+                            # Built outside the try: a context that cannot be
+                            # built is not a callback failure and must not be
+                            # reported as one.
+                            c_context = build_chunking_context()
                             try:
                                 # Keep the documented extension point on the
                                 # event loop; synchronous factories may touch
@@ -5325,7 +5356,7 @@ class _PipelineMixin:
                                 chunking_result = invoke_chunker(
                                     self.chunking_func,
                                     *c_args,
-                                    context=chunking_context,
+                                    context=c_context,
                                 )
                                 if inspect.isawaitable(chunking_result):
                                     chunking_result = await chunking_result
@@ -5547,7 +5578,7 @@ class _PipelineMixin:
                         chunking_result = invoke_chunker(
                             self.chunking_func,
                             *legacy_args,
-                            context=chunking_context,
+                            context=build_chunking_context(),
                         )
                     chunk_method = "legacy_chunking_func"
                     sidecar_backfill_eligible = is_builtin_chunker
@@ -5650,6 +5681,7 @@ class _PipelineMixin:
                         max_tokens=self.embedding_token_limit,
                         overlap_tokens=self.embedding_chunk_overlap_token_size,
                         source_content=content,
+                        embedding_func=self.embedding_func,
                     )
                     if len(chunking_result) != original_chunk_count:
                         logger.info(
@@ -5848,6 +5880,10 @@ class _PipelineMixin:
                     # data is not — a false PROCESSED that recovery can never
                     # detect (status is the commit record).
                     await self._insert_done()
+                    # A tracking write the flush kept after a transient failure
+                    # would land after busy is released, over a newer commit.
+                    # Re-flushed here, else the batch aborts like a raised flush.
+                    await self._require_tracking_commit_landed()
 
                     # A sibling document's flush error may have aborted the
                     # batch while our flush ran; do not mark PROCESSED during
@@ -6531,6 +6567,12 @@ class _PipelineMixin:
         ``parse_format`` / ``sidecar_location`` / ``parse_engine`` /
         ``update_time``) take precedence, while pre-existing fields are
         preserved.
+
+        Two optional keys are inputs to the fingerprint and are never
+        persisted: ``drawing_paths`` (the sidecar writer's local drawing
+        assets, hashed with the body) and ``incomplete_drawings`` (the parser
+        dropped an image, so this parse gets a document-scoped
+        ``incomplete:<doc_id>`` marker and skips cross-filename content dedup).
         """
         # Strip C0 control/separator chars (incl. \x1c-\x1f FS/GS/RS/US) from the
         # parsed body before it lands in full_docs — this is the single
@@ -6539,9 +6581,12 @@ class _PipelineMixin:
         # chunks; for sidecar engines it is an idempotent backstop (the sidecar
         # writer already cleaned the same text). Done before content_hash so the
         # dedup hash is computed on the sanitized body. No-op for clean input.
+        record = dict(record)
         record_content = record.get("content")
         if isinstance(record_content, str):
-            record = {**record, "content": strip_control_characters(record_content)}
+            record["content"] = strip_control_characters(record_content)
+        drawing_paths = record.pop("drawing_paths", None) or []
+        incomplete_drawings = bool(record.pop("incomplete_drawings", False))
 
         fmt = record.get("parse_format")
         content_hash: str | None = None
@@ -6549,10 +6594,20 @@ class _PipelineMixin:
         # for lightrag-format) so cross-filename dedup fires regardless of
         # whether the same body was ingested as raw text or via a sidecar.
         # ``strip_lightrag_doc_prefix`` is a no-op for non-lightrag formats.
-        if fmt in (FULL_DOCS_FORMAT_RAW, FULL_DOCS_FORMAT_LIGHTRAG):
-            content_hash = compute_text_content_hash(
-                strip_lightrag_doc_prefix(record.get("content") or "", fmt)
-            )
+        # Local drawings join the hash, so equal text with other images is not
+        # a duplicate; a text-only body keeps its MD5.
+        if incomplete_drawings:
+            # Non-empty and unique: it also replaces an older hash on backends
+            # that keep the stored value when an upsert carries none.
+            content_hash = f"{INCOMPLETE_CONTENT_HASH_PREFIX}{doc_id}"
+        elif fmt in (FULL_DOCS_FORMAT_RAW, FULL_DOCS_FORMAT_LIGHTRAG):
+            body = strip_lightrag_doc_prefix(record.get("content") or "", fmt)
+            if drawing_paths:
+                content_hash = await asyncio.to_thread(
+                    compute_parsed_content_hash, body, drawing_paths
+                )
+            else:
+                content_hash = compute_text_content_hash(body)
 
         # Owner-checked like every other write a worker makes (LR2 §7.7 items
         # 3/4/7). This one is reached from inside a parser via ``ctx.rag``, so it
@@ -6638,7 +6693,7 @@ class _PipelineMixin:
         as cheap as before: no keyed lock is acquired for a document that has no
         content twin.
         """
-        if not content_hash:
+        if not content_hash or content_hash.startswith(INCOMPLETE_CONTENT_HASH_PREFIX):
             return False
 
         match = await get_duplicate_doc_by_content_hash(

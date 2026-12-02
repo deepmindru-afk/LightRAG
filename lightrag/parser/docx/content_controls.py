@@ -22,10 +22,14 @@ A bibliography control (``w:bibliography``, or ``docPartGallery``
 can drop them whatever their heading says. A table is marked only when all
 its content lies in bibliography controls (:func:`is_bibliography_table`): a
 table that mixes a bibliography cell with other content stays body, keeping
-the bibliography text rather than dropping the rest.
+the bibliography text rather than dropping the rest. Content a TOC or
+placeholder control already hides from extraction does not count against
+that: it never reaches the table either way.
 """
 
 from docx.oxml.ns import qn
+
+from .ooxml import is_on
 
 # A content control keeps its content in w:sdtContent; custom XML markup
 # wraps it directly.
@@ -62,11 +66,7 @@ def is_placeholder_control(sdt) -> bool:
     if sdt_pr is None:
         return False
     placeholder = sdt_pr.find(qn("w:showingPlcHdr"))
-    return placeholder is not None and placeholder.get(qn("w:val")) not in (
-        "0",
-        "false",
-        "off",
-    )
+    return placeholder is not None and is_on(placeholder)
 
 
 def is_bibliography_control(sdt) -> bool:
@@ -90,16 +90,32 @@ def in_bibliography(element) -> bool:
     return False
 
 
+def in_hidden_control(element) -> bool:
+    """True when ``element`` sits inside a control :func:`is_hidden_control` names."""
+    parent = element.getparent()
+    while parent is not None:
+        if parent.tag == _SDT and is_hidden_control(parent):
+            return True
+        parent = parent.getparent()
+    return False
+
+
 def is_bibliography_table(tbl) -> bool:
     """True for a ``w:tbl`` whose every paragraph with content is bibliography.
 
     Any child other than paragraph properties and position markers counts as
     content (text, equations, drawings, even an empty run), so a doubtful
     table stays body: misjudging it keeps a bibliography, never drops a cell.
+    A paragraph inside a TOC or placeholder control is skipped rather than
+    counted: it is already excluded from extraction either way, so counting
+    it would only stop a genuinely bibliography-only table from being
+    marked, never protect real content.
     """
     found = False
     for paragraph in tbl.iter(_P):
         if all(child.tag in _NON_CONTENT for child in paragraph):
+            continue
+        if in_hidden_control(paragraph):
             continue
         if not in_bibliography(paragraph):
             return False

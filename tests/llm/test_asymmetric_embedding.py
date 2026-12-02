@@ -270,7 +270,7 @@ async def test_jina_default_task_is_query_when_context_query(monkeypatch):
 
     captured: list[dict] = []
 
-    async def fake_fetch(url, headers, data):
+    async def fake_fetch(url, headers, data, timeout=None):
         captured.append(data)
         return _fake_jina_response(len(data["input"]))
 
@@ -286,7 +286,7 @@ async def test_jina_default_task_is_passage_when_context_document(monkeypatch):
 
     captured: list[dict] = []
 
-    async def fake_fetch(url, headers, data):
+    async def fake_fetch(url, headers, data, timeout=None):
         captured.append(data)
         return _fake_jina_response(len(data["input"]))
 
@@ -302,7 +302,7 @@ async def test_jina_explicit_task_overrides_context(monkeypatch):
 
     captured: list[dict] = []
 
-    async def fake_fetch(url, headers, data):
+    async def fake_fetch(url, headers, data, timeout=None):
         captured.append(data)
         return _fake_jina_response(len(data["input"]))
 
@@ -337,7 +337,9 @@ async def test_gemini_task_type_query_for_query_context(gemini_client_cache_clea
     captured: list[dict] = []
 
     async def fake_embed_content(*, model, contents, config):
-        captured.append({"task_type": getattr(config, "task_type", None)})
+        captured.append(
+            {"task_type": getattr(config, "task_type", None), "contents": contents}
+        )
         resp = MagicMock()
         resp.embeddings = [MagicMock(values=[0.1] * 4) for _ in contents]
         return resp
@@ -347,9 +349,15 @@ async def test_gemini_task_type_query_for_query_context(gemini_client_cache_clea
 
     with patch.object(gemini_mod.genai, "Client", return_value=fake_client):
         await gemini_mod.gemini_embed.func(
-            texts=["q"], api_key="fake", context="query", task_type=None
+            texts=["q", "second"], api_key="fake", context="query", task_type=None
         )
     assert captured[0]["task_type"] == "RETRIEVAL_QUERY"
+    # Each text is its own Content: gemini-embedding-2 folds a plain list of
+    # strings into ONE vector, so the texts must not be sent as that list.
+    assert [
+        (type(content).__name__, [part.text for part in content.parts])
+        for content in captured[0]["contents"]
+    ] == [("Content", ["q"]), ("Content", ["second"])]
 
 
 @pytest.mark.asyncio

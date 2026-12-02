@@ -536,8 +536,20 @@ class PGTableGraphStorage(BaseGraphStorage):
                     self.workspace = self.db.workspace
                 elif not getattr(self, "workspace", None):
                     self.workspace = "default"
-                await self._db.execute(_DDL)
-                await self._normalize_legacy_edges()
+                try:
+                    if getattr(self._db, "auto_migrate", True) is False:
+                        from .postgres_schema import validate_graph_tables
+
+                        await validate_graph_tables(
+                            self._db, self.workspace, self.namespace
+                        )
+                    else:
+                        await self._db.execute(_DDL)
+                        await self._normalize_legacy_edges()
+                except BaseException:
+                    await ClientManager.release_client(self.db)
+                    self.db = None
+                    raise
         logger.info(f"[{self.workspace}] PGTableGraphStorage initialized")
 
     async def finalize(self) -> None:
@@ -994,8 +1006,8 @@ class PGTableGraphStorage(BaseGraphStorage):
         #
         # The CASE mirrors _search_score / NetworkXStorage.search_labels' scoring
         # RULES: the +50 word-boundary bonus is nested INSIDE the ELSE branch so
-        # it can never apply to an exact or prefix match (AGE's SQL adds it
-        # unconditionally, which is the divergent one). LENGTH() counts
+        # it can never apply to an exact or prefix match (PGGraphStorage's AGE
+        # SQL nests it the same way). LENGTH() counts
         # characters like Python len(), not octets. ORDER BY id COLLATE "C"
         # reproduces Python's code-point tie-break on the original,
         # non-lowercased id.

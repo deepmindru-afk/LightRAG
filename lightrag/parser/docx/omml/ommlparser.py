@@ -320,16 +320,24 @@ class OMMLParser:
         for child in root:
             for child2 in child:
                 if child.tag == qn("m:dPr"):
+                    # Only an ABSENT begChr / sepChr / endChr selects its
+                    # default. One present without its schema-required m:val
+                    # is drawn by Word (verified on Word for Mac 16.64) as no
+                    # character, exactly like m:val="", so both read as "".
+                    # A None separator would fail the whole document on the
+                    # concatenation below.
                     if child2.tag == qn("m:begChr"):
-                        start_bracket = _normalize_delimiter(
-                            child2.attrib.get(qn("m:val"))
+                        start_bracket = (
+                            _normalize_delimiter(child2.attrib.get(qn("m:val"))) or ""
                         )
                     if child2.tag == qn("m:endChr"):
-                        end_bracket = _normalize_delimiter(
-                            child2.attrib.get(qn("m:val"))
+                        end_bracket = (
+                            _normalize_delimiter(child2.attrib.get(qn("m:val"))) or ""
                         )
                     if child2.tag == qn("m:sepChr"):
-                        seperator = _normalize_separator(child2.attrib.get(qn("m:val")))
+                        seperator = (
+                            _normalize_separator(child2.attrib.get(qn("m:val"))) or ""
+                        )
                 if child2.tag == qn("m:m"):
                     is_matrix = True
 
@@ -436,28 +444,40 @@ class OMMLParser:
         subscript = ""
         superscript = ""
         text = ""
-        func_name = "sin"
+        func_name = ""
         for child in root:
             if child.tag == qn("m:fName"):
                 for child2 in child:
-                    if child2.tag in [qn("m:sSup"), qn("m:sSub"), qn("m:r")]:
+                    if child2.tag in [
+                        qn("m:sSup"),
+                        qn("m:sSub"),
+                        qn("m:sSubSup"),
+                        qn("m:r"),
+                    ]:
                         for child3 in child2:
                             if child3.tag == qn("m:sub"):
                                 subscript = self.parse(child3)
                             if child3.tag == qn("m:sup"):
                                 superscript = self.parse(child3)
                             if child3.tag == qn("m:t") or child3.tag == qn("m:e"):
-                                func_name = self.parse(child3)
+                                func_name += self.parse(child3)
                     elif child2.tag == qn("m:limLow"):
                         for child3 in child2:
                             if child3.tag == qn("m:lim"):
                                 for child4 in child3:
                                     subscript += self.parse(child4)
                             if child3.tag == qn("m:e"):
-                                func_name = self.parse(child3)
+                                func_name += self.parse(child3)
+                    elif child2.tag in self.parsers:
+                        func_name += self.parsers[child2.tag](self, child2)
 
             if child.tag == qn("m:e"):
                 text += self.parse(child)
+        # parse_t turns a whitespace-only run into " ", which would otherwise
+        # keep an accumulated name such as "cos " out of FUNCTION_MAP. A name
+        # that yields no text stays empty: substituting a default one (such as
+        # "sin") silently changes the equation.
+        func_name = func_name.strip()
         if func_name in ["lim", "max", "min"]:
             return f"\\{func_name}\\limits_{{{subscript}}}^{{{superscript}}}{{{text}}}"
         if func_name not in self.FUNCTION_MAP:

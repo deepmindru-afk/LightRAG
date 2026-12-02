@@ -46,14 +46,17 @@ from ..base import (
 from ..exceptions import (
     ReferencesIntactFlushError,
     SourceConflictRepairCASError,
+    StorageCapabilityError,
     StorageControlPlaneError,
     StorageNotInitializedError,
     StorageRecordNotFoundError,
 )
 from ..utils import (
     logger,
+    parse_bool_setting,
     compute_mdhash_id,
     _cooperative_yield,
+    get_env_value,
     merge_source_ids,
     parse_cache_key,
     validate_workspace,
@@ -95,6 +98,15 @@ config.read("config.ini", "utf-8")
 def _get_opensearch_env(key, fallback):
     cfg_key = key.replace("OPENSEARCH_", "").lower()
     return os.environ.get(key, config.get("opensearch", cfg_key, fallback=fallback))
+
+
+def _get_opensearch_bool(key, fallback):
+    return parse_bool_setting(
+        key,
+        _get_opensearch_env(key, str(fallback).lower()),
+        fallback,
+        source="OpenSearch setting",
+    )
 
 
 def _get_index_number_of_shards() -> int:
@@ -245,6 +257,24 @@ def _extract_bulk_failed_ids(
                     )
                 )
     return retryable, non_retryable
+
+
+def _raise_bulk_delete_failures(failed: list[Any], *, context: str) -> None:
+    """Reject incomplete deletes while treating already-absent rows as success."""
+    errors = [
+        payload
+        for entry in failed
+        for op, payload in entry.items()
+        if not 200 <= payload["status"] < 300
+        and not (op == "delete" and payload["status"] == 404)
+    ]
+    if errors:
+        sample = ", ".join(
+            f"{item['_id']}/status={item['status']}/"
+            f"{_summarize_bulk_error(item.get('error'))}"
+            for item in errors[:5]
+        )
+        raise OpenSearchException(f"{context}: bulk deletion failed: {sample}")
 
 
 # Flush-time bulk batching limits. opensearch-py's helpers.async_bulk already
@@ -598,6 +628,36 @@ async def _claim_index_for_workspace(
 # watching a large-index reindex see liveness and an X/total denominator.
 _EDGE_MIGRATION_PROGRESS_INTERVAL = 50_000
 
+# Multi-valued keyword field on the edge document holding BOTH endpoint ids, so
+# one terms aggregation yields true undirected degree in a single bucket per
+# entity. See _edge_endpoints and docs/design/OpenSearchDegreeRanking.md.
+_EDGE_ENDPOINTS_FIELD = "endpoints"
+
+# Index _meta flag marking that every edge doc carries _EDGE_ENDPOINTS_FIELD.
+# Until it is set, degree ranking falls back to the legacy endpoint-pair
+# aggregations, whose candidate set is approximate.
+_EDGE_ENDPOINTS_META_FLAG = "edge_endpoints_v1"
+
+# Painless backfill for legacy edge docs written before `endpoints` existed.
+# Mirrors _edge_endpoints: both ids, deduplicated for a self-loop. A doc with
+# no endpoint ids is left untouched -- there is nothing to derive the value
+# from, and it is unreachable from the ranking either way.
+_EDGE_ENDPOINTS_BACKFILL_SCRIPT = (
+    "def s = ctx._source.source_node_id; "
+    "def t = ctx._source.target_node_id; "
+    "if (s == null || t == null) { ctx.op = 'noop'; return; } "
+    "ctx._source.endpoints = s.equals(t) ? [s] : [s, t];"
+)
+
+# Multiplier applied to a terms aggregation's `size` to derive `shard_size`.
+# A terms agg asks each shard for its own top `shard_size` buckets and merges
+# them, so a bucket outside a shard's local top-N contributes nothing and the
+# merged doc_count can be short. Over-fetching per shard shrinks that error;
+# the response's doc_count_error_upper_bound reports what is left. Irrelevant
+# at the single-shard default (OPENSEARCH_NUMBER_OF_SHARDS=1), where a terms
+# agg is exact.
+_DEGREE_AGG_SHARD_SIZE_FACTOR = 4
+
 # Ceiling on how many same-depth candidates get a degree lookup before the
 # max_nodes cap. node_degrees_batch puts the whole list in four `terms` clauses
 # (two in the query, two in the aggregation filters) and asks for one bucket per
@@ -622,6 +682,23 @@ def _canonical_edge_id(source_node_id: str, target_node_id: str) -> str:
     """
     lo, hi = sorted((source_node_id, target_node_id))
     return compute_mdhash_id(f"{lo}-{hi}", prefix="edge-")
+
+
+def _edge_endpoints(source_node_id: str, target_node_id: str) -> list[str]:
+    """Both endpoint ids of an edge, deduplicated, for ``endpoints``.
+
+    A terms aggregation over this field buckets by VALUE and counts DOCUMENTS,
+    so each edge contributes exactly one to each distinct endpoint's bucket:
+    one aggregation, one bucket per entity, holding true undirected degree.
+    That is what makes the wildcard ranking's candidate set complete — the
+    legacy pair of per-field aggregations each returned only its own top-N, so
+    an entity outside both never reached the sort.
+
+    The ids are deduplicated only so the field never holds a repeated value;
+    the graph is not allowed to hold a self-loop
+    (``BaseGraphStorage.node_degree``), so no ranking depends on how one counts.
+    """
+    return list(dict.fromkeys((source_node_id, target_node_id)))
 
 
 def _edge_source_id_list(doc: dict[str, Any]) -> list[str]:
@@ -804,14 +881,8 @@ class ClientManager:
                 hosts = [h.strip() for h in hosts_str.split(",") if h.strip()]
                 username = _get_opensearch_env("OPENSEARCH_USER", "admin")
                 password = _get_opensearch_env("OPENSEARCH_PASSWORD", "admin")
-                use_ssl = _get_opensearch_env("OPENSEARCH_USE_SSL", "true").lower() in (
-                    "true",
-                    "1",
-                    "yes",
-                )
-                verify_certs = _get_opensearch_env(
-                    "OPENSEARCH_VERIFY_CERTS", "false"
-                ).lower() in ("true", "1", "yes")
+                use_ssl = _get_opensearch_bool("OPENSEARCH_USE_SSL", True)
+                verify_certs = _get_opensearch_bool("OPENSEARCH_VERIFY_CERTS", False)
                 timeout = int(_get_opensearch_env("OPENSEARCH_TIMEOUT", "30"))
                 max_retries = int(_get_opensearch_env("OPENSEARCH_MAX_RETRIES", "3"))
 
@@ -1025,6 +1096,9 @@ class OpenSearchKVStorage(BaseKVStorage):
     """Key-Value storage using OpenSearch. Uses dynamic mapping to support varied schemas."""
 
     supports_strict_point_reads: ClassVar[bool] = True
+    # Upserts wait in ``_pending_upserts``, visible to this process only, until
+    # ``index_done_callback``: admin graph writes must not overlap the pipeline.
+    buffers_writes_per_process: ClassVar[bool] = True
 
     client: AsyncOpenSearch = field(default=None)
     _index_name: str = field(default="", init=False)
@@ -1057,6 +1131,10 @@ class OpenSearchKVStorage(BaseKVStorage):
         # mirrors what was introduced for OpenSearchVectorDBStorage.
         self._pending_upserts: dict[str, dict[str, Any]] = {}
         self._pending_kv_deletes: set[str] = set()
+        # Ids the latest flush ATTEMPTED and kept after a retryable per-item
+        # failure. Distinguishes those from operations buffered after that
+        # flush, which no commit has tried yet; see ``has_retained_writes``.
+        self._retained_ids: set[str] = set()
         # Namespace-keyed lock (multi-process aware) is assigned in
         # initialize(). All buffer reads / writes and the flush itself
         # acquire this lock so an in-flight flush cannot interleave with
@@ -1723,6 +1801,10 @@ class OpenSearchKVStorage(BaseKVStorage):
             }
             pending_deletes.clear()
             pending_deletes.update(new_deletes)
+            # Every buffered operation was part of this bulk (the flush holds
+            # ``_flush_lock`` throughout), so what is left now is exactly what
+            # the server refused for a retryable reason.
+            self._retained_ids = set(pending_upserts) | new_deletes
 
             if retryable_ids:
                 logger.warning(
@@ -1758,10 +1840,27 @@ class OpenSearchKVStorage(BaseKVStorage):
         if self._flush_lock is None:
             self._pending_upserts.clear()
             self._pending_kv_deletes.clear()
+            self._retained_ids.clear()
             return
         async with self._flush_lock:
             self._pending_upserts.clear()
             self._pending_kv_deletes.clear()
+            self._retained_ids.clear()
+
+    def discard_buffered_writes(self) -> int:
+        """Synchronously drop every buffered upsert and delete; return how many.
+
+        Without the flush lock, on purpose: the admin-write gate calls this
+        while a cancellation is propagating and holds the pipeline ``busy``
+        reservation and the admin lock, so no flush of this buffer is running.
+        Clearing between two awaits is atomic on the event loop, and a flush
+        suspended mid-way only ever ``pop``s ids it may no longer find.
+        """
+        dropped = len(self._pending_upserts) + len(self._pending_kv_deletes)
+        self._pending_upserts.clear()
+        self._pending_kv_deletes.clear()
+        self._retained_ids.clear()
+        return dropped
 
     async def drop_pending_upserts(self, *, cache_types: set[str] | None = None) -> int:
         """Discard buffered upserts, KEEPING the buffered deletes.
@@ -1809,6 +1908,27 @@ class OpenSearchKVStorage(BaseKVStorage):
             if self._pending_upserts:
                 return True
             return include_deletes and bool(self._pending_kv_deletes)
+
+        if self._flush_lock is None:  # see drop_pending_index_ops
+            return _answer()
+        async with self._flush_lock:
+            return _answer()
+
+    async def has_retained_writes(self) -> bool:
+        """Whether the latest flush kept an operation after a retryable failure.
+
+        Unlike ``has_pending_index_ops`` this ignores operations buffered after
+        that flush: no commit has tried them yet, so they are not evidence that
+        a commit failed. Waits for an in-flight flush, so the answer covers
+        every operation buffered before the call. Upserts and deletes both
+        count -- a retained tombstone lands as late as a retained row.
+        """
+
+        def _answer() -> bool:
+            return any(
+                doc_id in self._pending_upserts or doc_id in self._pending_kv_deletes
+                for doc_id in self._retained_ids
+            )
 
         if self._flush_lock is None:  # see drop_pending_index_ops
             return _answer()
@@ -3751,7 +3871,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 {"_op_type": "delete", "_index": self._index_name, "_id": doc_id}
                 for doc_id in ids
             ]
-            await _run_chunked_async_bulk(
+            _, failed = await _run_chunked_async_bulk(
                 self.client,
                 actions,
                 max_payload_bytes=self._max_upsert_payload_bytes,
@@ -3761,11 +3881,15 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 raise_on_error=False,
                 refresh="wait_for",
             )
+            _raise_bulk_delete_failures(
+                failed, context=f"[{self.workspace}] doc-status delete"
+            )
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_index_missing()
                 return
             logger.error(f"[{self.workspace}] Error deleting doc statuses: {e}")
+            raise
 
     async def drop(self) -> dict[str, str]:
         """Delete the entire doc status index."""
@@ -3803,7 +3927,9 @@ class OpenSearchGraphStorage(BaseGraphStorage):
     - Application-level batched BFS (fallback, works on any OpenSearch 3.x+)
 
     The strategy is auto-detected during initialize() and can be overridden via
-    the OPENSEARCH_USE_PPL_GRAPHLOOKUP environment variable (true/false).
+    the OPENSEARCH_USE_PPL_GRAPHLOOKUP environment variable (any boolean spelling
+    get_env_value accepts, e.g. true/false or 1/0); an unset, blank or
+    unrecognized value keeps auto-detection.
     """
 
     client: AsyncOpenSearch = field(default=None)
@@ -3813,6 +3939,9 @@ class OpenSearchGraphStorage(BaseGraphStorage):
     _nodes_dirty: bool = field(default=False, init=False)
     _edges_dirty: bool = field(default=False, init=False)
     _ppl_graphlookup_available: bool = field(default=False, init=False)
+    _edge_endpoints_mapped: bool = field(default=False, init=False)
+    _edge_endpoints_ready: bool = field(default=False, init=False)
+    _degree_error_bound_reported: bool = field(default=False, init=False)
 
     def __init__(self, namespace, global_config, embedding_func, workspace=None):
         super().__init__(
@@ -3843,6 +3972,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 self.client = await ClientManager.get_client()
             await self._create_indices_if_not_exist()
             await self._migrate_edges_to_canonical_id_if_needed()
+            await self._ensure_edge_endpoints_ready()
             self._indices_ready = True
             self._nodes_dirty = False
             self._edges_dirty = False
@@ -3914,13 +4044,12 @@ class OpenSearchGraphStorage(BaseGraphStorage):
 
     async def _detect_ppl_graphlookup(self):
         """Detect whether PPL graphlookup command is available on this cluster."""
-        env_override = os.environ.get("OPENSEARCH_USE_PPL_GRAPHLOOKUP", "").lower()
-        if env_override == "true":
-            self._ppl_graphlookup_available = True
-            return
-        if env_override == "false":
-            self._ppl_graphlookup_available = False
-            return
+        raw_env_override = os.environ.get("OPENSEARCH_USE_PPL_GRAPHLOOKUP")
+        if raw_env_override is not None and raw_env_override.strip():
+            env_override = get_env_value("OPENSEARCH_USE_PPL_GRAPHLOOKUP", None, bool)
+            if env_override is not None:
+                self._ppl_graphlookup_available = env_override
+                return
         # Auto-detect by sending a minimal PPL query
         try:
             await self.client.transport.perform_request(
@@ -3990,12 +4119,20 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 body = {
                     "mappings": {
                         "dynamic": True,
-                        "_meta": _workspace_index_meta(
-                            self.workspace, self.final_namespace
-                        ),
+                        # The readiness flag is stamped at creation: the
+                        # index is empty and built from the current mapping,
+                        # so every edge it will ever hold carries `endpoints`
+                        # from its first write.
+                        "_meta": {
+                            **_workspace_index_meta(
+                                self.workspace, self.final_namespace
+                            ),
+                            _EDGE_ENDPOINTS_META_FLAG: True,
+                        },
                         "properties": {
                             "source_node_id": {"type": "keyword"},
                             "target_node_id": {"type": "keyword"},
+                            _EDGE_ENDPOINTS_FIELD: {"type": "keyword"},
                             "relationship": {"type": "keyword"},
                             "description": {"type": "text"},
                             "weight": {"type": "float"},
@@ -4014,6 +4151,8 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     },
                 }
                 await self.client.indices.create(index=self._edges_index, body=body)
+                self._edge_endpoints_mapped = True
+                self._edge_endpoints_ready = True
                 logger.info(
                     f"[{self.workspace}] Created edges index: {self._edges_index}"
                 )
@@ -4287,6 +4426,283 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 f"{self._edges_index}: {e}; aborting startup"
             )
             raise
+
+    @staticmethod
+    def _edge_missing_endpoints_query() -> dict[str, Any]:
+        """Edge docs the degree aggregation should see but cannot.
+
+        Only docs the ranking could ever use: one missing an endpoint id
+        cannot be given an ``endpoints`` value and must not hold the readiness
+        flag back forever.
+        """
+        return {
+            "bool": {
+                "must": [
+                    {"exists": {"field": "source_node_id"}},
+                    {"exists": {"field": "target_node_id"}},
+                ],
+                "must_not": [{"exists": {"field": _EDGE_ENDPOINTS_FIELD}}],
+            }
+        }
+
+    def _edge_document(
+        self, source_node_id: str, target_node_id: str, edge_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The edge document both upsert paths write, minus ``source_ids``.
+
+        ``endpoints`` is set from the ids being written, never copied from
+        ``edge_data`` (a payload read from another edge carries that edge's
+        value), and only once the field's ``keyword`` mapping is confirmed:
+        see :meth:`_ensure_edge_endpoints_ready`.
+        """
+        doc = {
+            k: v
+            for k, v in edge_data.items()
+            if k not in ("_id", _EDGE_ENDPOINTS_FIELD)
+        }
+        doc["source_node_id"] = source_node_id
+        doc["target_node_id"] = target_node_id
+        if self._edge_endpoints_mapped:
+            doc[_EDGE_ENDPOINTS_FIELD] = _edge_endpoints(source_node_id, target_node_id)
+        return doc
+
+    async def _count_edges_missing_endpoints(
+        self, *, terminate_after: int | None = None
+    ) -> int:
+        """How many rankable edge docs still lack ``endpoints``.
+
+        Raises ``OpenSearchException`` unless every shard answered: ``_count``
+        returns 200 with the shards that did respond, and a zero over part of
+        the index is not evidence that nothing is missing.
+
+        ``terminate_after=1`` turns the count into the startup coverage probe.
+        It bounds the documents collected, not the shards consulted: a clean
+        index pays one zero-hit query, and an index with a backlog stops at
+        the first hit instead of sizing a backlog the backfill counts anyway.
+        """
+        kwargs: dict[str, Any] = {}
+        if terminate_after is not None:
+            kwargs["terminate_after"] = terminate_after
+        response = await self.client.count(
+            index=self._edges_index,
+            body={"query": self._edge_missing_endpoints_query()},
+            **kwargs,
+        )
+        shards = response.get("_shards") or {}
+        if shards.get("failed") != 0 or shards.get("successful") != shards.get("total"):
+            raise OpenSearchException(f"partial_shard_count: {shards}")
+        return int(response["count"])
+
+    async def _ensure_edge_endpoints_ready(self) -> None:
+        """Land the ``endpoints`` mapping and backfill it on legacy edge docs.
+
+        Sets :attr:`_edge_endpoints_ready` once every rankable edge document
+        carries the field; until then the ranking keeps the legacy
+        endpoint-pair aggregations. Rules a caller or an editor must keep:
+
+        - **It degrades, it never fails startup.** The legacy aggregations are
+          the behaviour that shipped before, so any ``OpenSearchException``
+          here leaves the flag unset and logs a warning. A degraded process
+          stays degraded until its next ``initialize``.
+        - **The ``_meta`` flag means "a backfill completed", not "the field is
+          universal"**: nothing fences an old-version writer. Every startup on
+          an existing index therefore re-checks coverage before trusting it,
+          and a dirty index is backfilled again.
+        - **"Cannot verify" is not "verified clean".** A coverage probe that
+          fails falls through to the backfill's own count; it never sets the
+          flag by itself.
+        - **Writes emit the field only once its ``keyword`` mapping is
+          confirmed** (:attr:`_edge_endpoints_mapped`). The index is
+          ``dynamic: true``: a first write without the mapping would create a
+          ``text`` field, which cannot be aggregated or changed in place. An
+          existing non-keyword mapping therefore never becomes ready.
+        - A count over part of the shards is a failed count, not a zero.
+        - The ``_meta`` write must spread the existing ``_meta`` so the
+          canonical-edge-id flag on the same index survives.
+
+        Mechanism, the accepted residues (the rolling-deploy window, a
+        backfill outliving the client timeout) and the rejected alternatives
+        are in docs/design/OpenSearchDegreeRanking.md.
+        """
+        if self._edge_endpoints_ready:
+            return
+        try:
+            if not await self.client.indices.exists(index=self._edges_index):
+                # No index yet: _create_indices_if_not_exist will build it from
+                # the current mapping and flag it ready.
+                return
+
+            mapping = await self.client.indices.get_mapping(index=self._edges_index)
+            index_mapping = mapping.get(self._edges_index, {}).get("mappings", {})
+            meta = index_mapping.get("_meta", {})
+            field_mapping = index_mapping.get("properties", {}).get(
+                _EDGE_ENDPOINTS_FIELD
+            )
+            if field_mapping is None:
+                # Explicit keyword mapping, and BEFORE any write emits the
+                # field: the index is `dynamic: true`, and a dynamically mapped
+                # string array becomes `text`, which cannot be aggregated and
+                # cannot be changed in place.
+                await self.client.indices.put_mapping(
+                    index=self._edges_index,
+                    body={"properties": {_EDGE_ENDPOINTS_FIELD: {"type": "keyword"}}},
+                )
+                logger.info(
+                    f"[{self.workspace}] Added {_EDGE_ENDPOINTS_FIELD} mapping to "
+                    f"{self._edges_index}"
+                )
+            elif field_mapping.get("type") != "keyword":
+                logger.warning(
+                    f"[{self.workspace}] {_EDGE_ENDPOINTS_FIELD} on "
+                    f"{self._edges_index} is mapped as "
+                    f"{field_mapping.get('type')!r}, not 'keyword', and cannot "
+                    f"be aggregated; degree ranking stays on the legacy "
+                    f"approximate aggregations until the index is reindexed"
+                )
+                return
+            self._edge_endpoints_mapped = True
+
+            flagged = bool(meta.get(_EDGE_ENDPOINTS_META_FLAG))
+            if flagged:
+                try:
+                    dirty = bool(
+                        await self._count_edges_missing_endpoints(terminate_after=1)
+                    )
+                except OpenSearchException as e:
+                    # "Cannot verify" is not "verified clean": fall through
+                    # to the backfill's own count. A clean index is re-stamped
+                    # at once, a dirty one is repaired in this startup, and a
+                    # store that is still unreachable fails that count too and
+                    # degrades through the outer handler.
+                    logger.warning(
+                        f"[{self.workspace}] Could not revalidate "
+                        f"{_EDGE_ENDPOINTS_FIELD} coverage on "
+                        f"{self._edges_index}: {e}; re-running the backfill "
+                        f"check rather than trusting the flag"
+                    )
+                else:
+                    if not dirty:
+                        self._edge_endpoints_ready = True
+                        return
+                    logger.warning(
+                        f"[{self.workspace}] Edge docs without {_EDGE_ENDPOINTS_FIELD} "
+                        f"found in {self._edges_index} after the readiness flag was "
+                        f"set; an old-version writer during a rolling deploy is the "
+                        f"usual cause. Re-running the backfill"
+                    )
+
+            remaining = await self._count_edges_missing_endpoints()
+            if remaining:
+                logger.info(
+                    f"[{self.workspace}] Backfilling {_EDGE_ENDPOINTS_FIELD} on "
+                    f"{remaining} edge docs in {self._edges_index}"
+                )
+                # conflicts=proceed: a concurrent writer's version bump is not a
+                # failure here, because that writer's own doc already carries
+                # `endpoints`. The recount below is what decides completeness.
+                await self.client.update_by_query(
+                    index=self._edges_index,
+                    body={
+                        "query": self._edge_missing_endpoints_query(),
+                        "script": {
+                            "lang": "painless",
+                            "source": _EDGE_ENDPOINTS_BACKFILL_SCRIPT,
+                        },
+                    },
+                    conflicts="proceed",
+                    refresh=True,
+                    wait_for_completion=True,
+                )
+                remaining = await self._count_edges_missing_endpoints()
+                if remaining:
+                    logger.warning(
+                        f"[{self.workspace}] {remaining} edge docs in "
+                        f"{self._edges_index} still lack {_EDGE_ENDPOINTS_FIELD}; "
+                        f"degree ranking stays on the legacy approximate "
+                        f"aggregations and the backfill retries on next startup"
+                    )
+                    return
+
+            await self.client.indices.put_mapping(
+                index=self._edges_index,
+                body={"_meta": {**meta, _EDGE_ENDPOINTS_META_FLAG: True}},
+            )
+            self._edge_endpoints_ready = True
+            logger.info(
+                f"[{self.workspace}] {_EDGE_ENDPOINTS_FIELD} ready on "
+                f"{self._edges_index}; degree ranking is exact"
+            )
+        except OpenSearchException as e:
+            logger.warning(
+                f"[{self.workspace}] Could not prepare {_EDGE_ENDPOINTS_FIELD} on "
+                f"{self._edges_index}: {e}; degree ranking stays on the legacy "
+                f"approximate aggregations"
+            )
+
+    async def _degree_map_from_edge_index(self, size: int) -> dict[str, int]:
+        """Undirected degree per entity, for the top ``size`` candidates.
+
+        With ``endpoints`` backfilled this is one terms aggregation returning
+        one bucket per entity, so the candidate set is the global top ``size``
+        by undirected degree. Without it, it falls back to the legacy union of
+        two per-field aggregations, each asked for ``size``: an entity whose
+        in- and out-degree both fall outside their respective lists is absent
+        from the map however high its total degree is. Callers get the same
+        shape either way.
+
+        A missing EDGE index is an empty edge set, not an error: the indices
+        are marked missing and the map comes back empty, so the caller ranks
+        from the node index alone (see :meth:`_mark_indices_missing`). Any
+        other ``OpenSearchException`` propagates.
+        """
+        if self._edge_endpoints_ready:
+            aggs: dict[str, Any] = {
+                "degrees": {
+                    "terms": {
+                        "field": _EDGE_ENDPOINTS_FIELD,
+                        "size": size,
+                        "shard_size": size * _DEGREE_AGG_SHARD_SIZE_FACTOR,
+                    }
+                }
+            }
+        else:
+            aggs = {
+                "src": {"terms": {"field": "source_node_id", "size": size}},
+                "tgt": {"terms": {"field": "target_node_id", "size": size}},
+            }
+        try:
+            response = await self.client.search(
+                index=self._edges_index, body={"size": 0, "aggs": aggs}
+            )
+        except OpenSearchException as e:
+            if not _is_missing_index_error(e):
+                raise
+            logger.warning(
+                f"[{self.workspace}] Edge index {self._edges_index} is "
+                "missing; ranking entities from the node index alone"
+            )
+            self._mark_indices_missing()
+            return {}
+        degree_map: dict[str, int] = {}
+        for name in aggs:
+            agg = response["aggregations"][name]
+            error_bound = agg.get("doc_count_error_upper_bound") or 0
+            if error_bound and not self._degree_error_bound_reported:
+                # Non-zero on a multi-shard index as soon as one shard holds
+                # more distinct ids than `shard_size`, which a large graph
+                # always does: reported once per process, not once per call.
+                self._degree_error_bound_reported = True
+                logger.warning(
+                    f"[{self.workspace}] Degree aggregation on "
+                    f"{self._edges_index} is approximate "
+                    f"(doc_count_error_upper_bound={error_bound}); a "
+                    f"single-shard index ranks exactly"
+                )
+            for bucket in agg["buckets"]:
+                degree_map[bucket["key"]] = (
+                    degree_map.get(bucket["key"], 0) + bucket["doc_count"]
+                )
+        return degree_map
 
     async def _merge_into_canonical_edge(
         self, canonical_id: str, reverse_docs: list[tuple[str, dict[str, Any]]]
@@ -4599,19 +5015,34 @@ class OpenSearchGraphStorage(BaseGraphStorage):
     # --- Batch operations ---
 
     async def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
-        """Batch-fetch multiple nodes by ID."""
-        if not self._indices_ready:
+        """Batch-fetch multiple nodes by ID.
+
+        An id is left out only when its mget item says ``found: false``. An
+        item-level error or a short/malformed ``docs`` array raises (see
+        ``_interpret_mget_item``), as in :meth:`has_nodes_batch`: callers read
+        a missing key as "this node does not exist" and act on it.
+        """
+        if not node_ids or not self._indices_ready:
             return {}
+        requested = list(dict.fromkeys(node_ids))
         try:
             response = await self.client.mget(
-                index=self._nodes_index, body={"ids": node_ids}
+                index=self._nodes_index, body={"ids": requested}
             )
+            docs = response.get("docs")
+            if not isinstance(docs, list) or len(docs) != len(requested):
+                raise RuntimeError(
+                    f"OpenSearch mget for {len(requested)} node ids returned "
+                    f"{len(docs) if isinstance(docs, list) else 'no'} items, "
+                    f"expected exactly {len(requested)}"
+                )
             result = {}
-            for doc in response["docs"]:
-                if doc.get("found"):
-                    data = doc["_source"]
-                    data["_id"] = doc["_id"]
-                    result[doc["_id"]] = data
+            for node_id, item in zip(requested, docs):
+                interpreted = _interpret_mget_item(item, node_id)
+                if interpreted is not None:
+                    data = interpreted["_source"]
+                    data["_id"] = interpreted["_id"]
+                    result[node_id] = data
             return result
         except OpenSearchException as e:
             if _is_missing_index_error(e):
@@ -4619,6 +5050,53 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 return {}
             logger.error(f"[{self.workspace}] Error batch-getting nodes: {e}")
             raise
+
+    async def get_edges_batch(
+        self, pairs: list[dict[str, str]]
+    ) -> dict[tuple[str, str], dict]:
+        """Batch-fetch edges with one mget of their canonical ``_id``.
+
+        Same contract as :meth:`get_edge` for every pair: keyed by the pair as
+        requested, a direction-independent lookup, and an absent edge left out.
+        A per-item error or a short/malformed ``docs`` array raises (see
+        ``_interpret_mget_item``) rather than reading as absent.
+        """
+        if not pairs or not self._indices_ready:
+            return {}
+        edge_ids = list(
+            dict.fromkeys(_canonical_edge_id(p["src"], p["tgt"]) for p in pairs)
+        )
+        try:
+            response = await self.client.mget(
+                index=self._edges_index, body={"ids": edge_ids}
+            )
+            docs = response.get("docs")
+            if not isinstance(docs, list) or len(docs) != len(edge_ids):
+                raise RuntimeError(
+                    f"OpenSearch mget for {len(edge_ids)} edge ids returned "
+                    f"{len(docs) if isinstance(docs, list) else 'no'} items, "
+                    f"expected exactly {len(edge_ids)}"
+                )
+            found: dict[str, dict] = {}
+            for edge_id, item in zip(edge_ids, docs):
+                interpreted = _interpret_mget_item(item, edge_id)
+                if interpreted is not None:
+                    found[edge_id] = {
+                        **interpreted["_source"],
+                        "_id": interpreted["_id"],
+                    }
+        except OpenSearchException as e:
+            if _is_missing_index_error(e):
+                self._mark_indices_missing()
+                return {}
+            logger.error(f"[{self.workspace}] Error batch-getting edges: {e}")
+            raise
+        result: dict[tuple[str, str], dict] = {}
+        for pair in pairs:
+            edge = found.get(_canonical_edge_id(pair["src"], pair["tgt"]))
+            if edge is not None:
+                result[(pair["src"], pair["tgt"])] = dict(edge)
+        return result
 
     async def node_degrees_batch(self, node_ids: list[str]) -> dict[str, int]:
         """Batch-fetch edge counts for multiple nodes using aggregations."""
@@ -4885,9 +5363,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 if node_id not in existing_endpoints:
                     await self._create_placeholder_node(node_id)
 
-            doc = {k: v for k, v in edge_data.items() if k != "_id"}
-            doc["source_node_id"] = source_node_id
-            doc["target_node_id"] = target_node_id
+            doc = self._edge_document(source_node_id, target_node_id, edge_data)
             if edge_data.get("source_id", ""):
                 doc["source_ids"] = edge_data["source_id"].split(GRAPH_FIELD_SEP)
 
@@ -5061,9 +5537,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             # logical edge regardless of direction.
             actions_by_id: dict[str, dict[str, Any]] = {}
             for src, tgt, edge_data in edges:
-                doc = {k: v for k, v in edge_data.items() if k != "_id"}
-                doc["source_node_id"] = src
-                doc["target_node_id"] = tgt
+                doc = self._edge_document(src, tgt, edge_data)
                 if edge_data.get("source_id", ""):
                     doc["source_ids"] = edge_data["source_id"].split(GRAPH_FIELD_SEP)
                 edge_id = _canonical_edge_id(src, tgt)
@@ -5114,18 +5588,24 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     }
                 }
             }
-            await self.client.delete_by_query(
-                index=self._edges_index,
-                body=body,
-                params={"conflicts": "proceed"},
-            )
-            # Delete the node
             try:
-                await self.client.delete(index=self._nodes_index, id=node_id)
-            except NotFoundError:
-                pass
-            self._nodes_dirty = True
-            self._edges_dirty = True
+                await self.client.delete_by_query(
+                    index=self._edges_index,
+                    body=body,
+                    params={"conflicts": "proceed"},
+                )
+                # Delete the node
+                try:
+                    await self.client.delete(index=self._nodes_index, id=node_id)
+                except NotFoundError:
+                    pass
+            finally:
+                # Marked once the write attempts are over, whatever their
+                # outcome: a failure can follow writes that already landed,
+                # and a mark set before them could be cleared by a concurrent
+                # read's refresh while they are still in flight.
+                self._nodes_dirty = True
+                self._edges_dirty = True
         except OpenSearchException as e:
             logger.error(f"[{self.workspace}] Error deleting node {node_id}: {e}")
             raise
@@ -5135,7 +5615,9 @@ class OpenSearchGraphStorage(BaseGraphStorage):
 
         Marks node and edge search views dirty so refresh happens lazily on the
         next search/count-based graph read. Uses conflicts="proceed" to
-        tolerate already-deleted matches.
+        tolerate already-deleted matches. Raises when any node delete is
+        rejected (a 404 counts as deleted); ``delete_by_query`` needs no item
+        check because the server answers non-2xx when it records a failure.
         """
         if not nodes:
             return
@@ -5154,27 +5636,36 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     }
                 }
             }
-            await self.client.delete_by_query(
-                index=self._edges_index,
-                body=body,
-                params={"conflicts": "proceed"},
-            )
-            # Delete nodes
             actions = [
                 {"_op_type": "delete", "_index": self._nodes_index, "_id": nid}
                 for nid in nodes
             ]
-            await _run_chunked_async_bulk(
-                self.client,
-                actions,
-                max_payload_bytes=self._max_upsert_payload_bytes,
-                max_records_per_batch=self._max_delete_records_per_batch,
-                log_prefix=f"[{self.workspace}] {self.namespace} nodes:",
-                what="node delete",
-                raise_on_error=False,
+            try:
+                await self.client.delete_by_query(
+                    index=self._edges_index,
+                    body=body,
+                    params={"conflicts": "proceed"},
+                )
+                # Delete nodes
+                _, failed = await _run_chunked_async_bulk(
+                    self.client,
+                    actions,
+                    max_payload_bytes=self._max_upsert_payload_bytes,
+                    max_records_per_batch=self._max_delete_records_per_batch,
+                    log_prefix=f"[{self.workspace}] {self.namespace} nodes:",
+                    what="node delete",
+                    raise_on_error=False,
+                )
+            finally:
+                # Marked once the write attempts are over, whatever their
+                # outcome: a failure can follow writes that already landed,
+                # and a mark set before them could be cleared by a concurrent
+                # read's refresh while they are still in flight.
+                self._nodes_dirty = True
+                self._edges_dirty = True
+            _raise_bulk_delete_failures(
+                failed, context=f"[{self.workspace}] node delete"
             )
-            self._nodes_dirty = True
-            self._edges_dirty = True
         except OpenSearchException as e:
             logger.error(f"[{self.workspace}] Error removing nodes: {e}")
             raise
@@ -5185,7 +5676,8 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         Startup migration is fail-fast, so every edge is keyed by its canonical
         (sorted-pair) ``_id``. Delete that single id per edge — dedup via a set so
         reciprocal inputs ``(A,B)`` and ``(B,A)`` collapse to one delete op. The
-        raw bulk API does not raise on a 404 delete.
+        raw bulk API answers 200 even when items fail, so every item is checked:
+        a 404 counts as deleted, any other failure raises.
 
         Marks edge search views dirty so refresh happens lazily on the next
         search/count-based graph read.
@@ -5217,9 +5709,19 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     f"[{self.workspace}] {self.namespace} edges: edge delete "
                     f"{len(operations)} ops split into bulk chunks (chunk={chunk})"
                 )
-            for i in range(0, len(operations), chunk):
-                await self.client.bulk(body=operations[i : i + chunk])
-            self._edges_dirty = True
+            try:
+                for i in range(0, len(operations), chunk):
+                    response = await self.client.bulk(body=operations[i : i + chunk])
+                    _raise_bulk_delete_failures(
+                        response["items"],
+                        context=f"[{self.workspace}] edge delete",
+                    )
+            finally:
+                # Marked once the write attempts are over, whatever their
+                # outcome: a failure can follow writes that already landed,
+                # and a mark set before them could be cleared by a concurrent
+                # read's refresh while they are still in flight.
+                self._edges_dirty = True
         except OpenSearchException as e:
             logger.error(f"[{self.workspace}] Error removing edges: {e}")
             raise
@@ -5538,6 +6040,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     "_id",
                     "source_node_id",
                     "target_node_id",
+                    _EDGE_ENDPOINTS_FIELD,
                     "relationship",
                     "source_ids",
                 )
@@ -5596,49 +6099,14 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             result.is_truncated = total > max_nodes
 
             if result.is_truncated:
-                # Get top nodes by degree
-                body = {
-                    "size": 0,
-                    "aggs": {
-                        "src": {
-                            "terms": {
-                                "field": "source_node_id",
-                                "size": max_nodes,
-                            }
-                        },
-                        "tgt": {
-                            "terms": {
-                                "field": "target_node_id",
-                                "size": max_nodes,
-                            }
-                        },
-                    },
-                }
-                degree_map: dict[str, int] = {}
-                try:
-                    resp = await self.client.search(index=self._edges_index, body=body)
-                except OpenSearchException as e:
-                    if not _is_missing_index_error(e):
-                        raise
-                    # A missing EDGE index is an empty edge set: every entity
-                    # ties at degree 0 and the isolated top-up below fills the
-                    # band from the node index. The rule get_popular_labels
-                    # follows; the edge pass at the end then finds the index
-                    # missing too and returns the nodes it collected.
-                    logger.warning(
-                        f"[{self.workspace}] Edge index {self._edges_index} is "
-                        "missing; ranking entities from the node index alone"
-                    )
-                    self._mark_indices_missing()
-                else:
-                    for bucket in resp["aggregations"]["src"]["buckets"]:
-                        degree_map[bucket["key"]] = (
-                            degree_map.get(bucket["key"], 0) + bucket["doc_count"]
-                        )
-                    for bucket in resp["aggregations"]["tgt"]["buckets"]:
-                        degree_map[bucket["key"]] = (
-                            degree_map.get(bucket["key"], 0) + bucket["doc_count"]
-                        )
+                # Twice max_nodes candidates: the cutoff is applied below only
+                # AFTER dangling endpoints are dropped, and the refill pass
+                # needs ranked ids past the cutoff to draw from. A missing edge
+                # index yields an empty map: every entity ties at degree 0 and
+                # the isolated top-up below fills the band from the node index;
+                # the edge pass at the end then finds the index missing too and
+                # returns the nodes it collected.
+                degree_map = await self._degree_map_from_edge_index(max_nodes * 2)
                 # Degree descending, then label ascending — the BaseGraphStorage
                 # tie-break, and the same ordering get_popular_labels uses.
                 # Sorting on the degree alone is stable, so the equal-degree
@@ -5646,14 +6114,12 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 # order: which entities the caller saw depended on how the
                 # buckets happened to come back.
                 #
-                # Exact WITHIN degree_map, which is itself approximate, so the
-                # ranking on this backend is too. Each aggregation above
-                # returns only its own top max_nodes buckets, so an entity whose
-                # in- and out-degree each fall outside their respective top-N
-                # never reaches this sort however high its undirected degree is;
-                # and terms aggregations are count-approximate across shards, so
-                # the degrees themselves can be off. Neither is fixable here --
-                # the data the sort would need never reaches the client.
+                # Exact once `endpoints` is backfilled: one bucket per entity
+                # holding its undirected degree, so the candidate set is the
+                # global top by degree. On an index still awaiting the backfill
+                # _degree_map_from_edge_index falls back to the union of two
+                # separately truncated top-N lists and the ranking stays
+                # approximate (docs/design/OpenSearchDegreeRanking.md).
                 ranked_ids = sorted(
                     degree_map, key=lambda label: (-degree_map[label], label)
                 )
@@ -6227,47 +6693,21 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         if not self._indices_ready or limit <= 0:
             return []
         try:
-            # Nodes as well as edges: the edge branch below may mark the
+            # Nodes as well as edges: the degree read below may mark the
             # indices missing, and the mark clears ``_nodes_dirty`` -- the node
             # scan would otherwise miss an entity written just before.
             await self._refresh_graph_indices_if_dirty(
                 refresh_nodes=True, refresh_edges=True
             )
-            body = {
-                "size": 0,
-                "aggs": {
-                    "src": {"terms": {"field": "source_node_id", "size": limit * 2}},
-                    "tgt": {"terms": {"field": "target_node_id", "size": limit * 2}},
-                },
-            }
-            degree_map: dict[str, int] = {}
-            try:
-                response = await self.client.search(index=self._edges_index, body=body)
-            except OpenSearchException as e:
-                if not _is_missing_index_error(e):
-                    raise
-                logger.warning(
-                    f"[{self.workspace}] Edge index {self._edges_index} is "
-                    "missing; ranking entities from the node index alone"
-                )
-                self._mark_indices_missing()
-            else:
-                # Keyed on edge ENDPOINTS, so an id with edge documents but no
-                # node document (a dangling endpoint, only reachable as a
-                # data-quality defect — the write path materializes both
-                # endpoints) also surfaces here. Left in deliberately:
-                # confirming every ranked id against the node index costs a
-                # round trip on every call, and the worst case is a picker
-                # entry whose entity lookup comes back empty, which the client
-                # reports rather than crashes on.
-                for bucket in response["aggregations"]["src"]["buckets"]:
-                    degree_map[bucket["key"]] = (
-                        degree_map.get(bucket["key"], 0) + bucket["doc_count"]
-                    )
-                for bucket in response["aggregations"]["tgt"]["buckets"]:
-                    degree_map[bucket["key"]] = (
-                        degree_map.get(bucket["key"], 0) + bucket["doc_count"]
-                    )
+            # Keyed on edge ENDPOINTS, so an id with edge documents but no node
+            # document (a dangling endpoint, only reachable as a data-quality
+            # defect — the write path materializes both endpoints) also surfaces
+            # here. Left in deliberately: confirming every ranked id against the
+            # node index costs a round trip on every call, and the worst case is
+            # a picker entry whose entity lookup comes back empty, which the
+            # client reports rather than crashes on. The `limit * 2` headroom
+            # covers the dangling ids the slice below then spends slots on.
+            degree_map = await self._degree_map_from_edge_index(limit * 2)
             # Ties break on the label, ascending — the ordering the SQL and
             # Cypher backends use, rather than aggregation bucket order.
             sorted_labels = sorted(
@@ -7307,6 +7747,37 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         response = await self.client.count(index=self._index_name)
         return response["count"] == 0
 
+    async def get_exact_count(self) -> int:
+        """Exact document count of this index. See ``BaseVectorStorage``.
+
+        Refreshes first, as ``is_empty`` does, because ``count`` is
+        search-based. An index that does not exist holds no vectors and
+        counts ``0``. No ``except``: a failed read propagates.
+        """
+        await self._recheck_index_presence()
+        async with self._flush_lock:
+            if self._pending_vector_docs or self._pending_vector_deletes:
+                raise StorageCapabilityError("pending_writes_not_flushed")
+            index_ready = self._index_ready
+        if not index_ready:
+            return 0
+        refreshed = await self.client.indices.refresh(index=self._index_name)
+        # A refresh that failed on a shard leaves durable writes unsearchable
+        # there, so the count below would read an older state. Its `total`
+        # also counts replica copies, which an unassigned replica (any
+        # single-node cluster) leaves short of `successful` without failing:
+        # only `failed` is evidence.
+        refresh_shards = (refreshed or {}).get("_shards") or {}
+        if refresh_shards.get("failed") != 0:
+            raise StorageCapabilityError(f"partial_refresh: {refresh_shards}")
+        response = await self.client.count(index=self._index_name)
+        # `_count` answers 200 with the shards that did respond; a count over
+        # part of the index is not exact.
+        shards = response.get("_shards") or {}
+        if shards.get("failed") != 0 or shards.get("successful") != shards.get("total"):
+            raise StorageCapabilityError(f"partial_shard_count: {shards}")
+        return int(response["count"])
+
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
         """Get a vector document by ID, with read-your-writes against the buffer.
 
@@ -7364,16 +7835,30 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
 
         The ``vector`` field is stripped from each result; see ``get_by_id``.
         """
+        return await self._read_by_ids(ids, strict=False)
+
+    async def get_by_ids_strict(self, ids: list[str]) -> list[dict[str, Any] | None]:
+        """``get_by_ids`` that raises instead of reporting a failed read as a
+        miss. See ``BaseVectorStorage.get_by_ids_strict``."""
+        return await self._read_by_ids(ids, strict=True)
+
+    async def _read_by_ids(
+        self, ids: list[str], *, strict: bool
+    ) -> list[dict[str, Any] | None]:
         if not ids:
             return []
-        # These reads answer a transport failure with a miss rather than an
-        # error (see the except blocks below), so the readiness probe follows
-        # the same convention. A WorkspaceIndexCollisionError is NOT swallowed
-        # -- it is a ValueError, and a misconfigured index must stay loud.
+        # Non-strict reads answer a transport failure with a miss rather than
+        # an error (see the except blocks below), so the readiness probe
+        # follows the same convention; strict reads raise at every one of
+        # them. A WorkspaceIndexCollisionError is never swallowed -- it is a
+        # ValueError, and a misconfigured index must stay loud. An index that
+        # is still absent after a probe that did not fail holds nothing, so a
+        # strict read answers None for every id, as get_exact_count answers 0.
         try:
             await self._recheck_index_presence()
         except OpenSearchException:
-            pass
+            if strict:
+                raise
         buffered: dict[str, dict[str, Any] | None] = {}
         remaining: list[str] = []
         async with self._flush_lock:
@@ -7399,7 +7884,20 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     body={"ids": remaining},
                     _source_excludes=["vector"],
                 )
-                for doc in response["docs"]:
+                docs = response["docs"]
+                if strict:
+                    # An item can fail on its own (a shard down) and come back
+                    # as {"error": ...} without "found": not an absence.
+                    # _interpret_mget_item raises on that and on any id or
+                    # shape mismatch; positional, so a short answer raises too.
+                    if len(docs) != len(remaining):
+                        raise RuntimeError(
+                            f"OpenSearch mget answered {len(docs)} of "
+                            f"{len(remaining)} requested ids"
+                        )
+                    for item, requested_id in zip(docs, remaining):
+                        _interpret_mget_item(item, requested_id)
+                for doc in docs:
                     if doc.get("found"):
                         data = doc["_source"]
                         data.pop("vector", None)
@@ -7408,7 +7906,11 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             except OpenSearchException as e:
                 if _is_missing_index_error(e):
                     self._mark_index_missing()
+                    if strict:
+                        raise
                 else:
+                    if strict:
+                        raise
                     logger.error(
                         f"[{self.workspace}] Error getting vectors by ids: {e}"
                     )
